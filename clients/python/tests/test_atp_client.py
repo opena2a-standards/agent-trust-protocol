@@ -5,7 +5,10 @@ category its expected block pins. The other tests sign proofs, tree heads and
 trees with keys generated here and check each Section 4.4 step, the RFC 9162
 proof algorithms and the client's requests against a local server. Step 7 is
 also checked on the Section 4.4.1 proof of ATP-SPEC.md, with the keys of its
-table.
+table. The Section 8.1 response of ATP-SPEC.md, with its cursor and agentDid,
+is applied to a proof by the verifier and requested from a local server, as
+are a page without entries and the Section 7.2 batch body; those tests are
+apart from the ones of the client's copy of the discovery document.
 
 Run from clients/python, with the package installed:
     python -m unittest discover -s tests
@@ -64,6 +67,15 @@ def two_authority_proof() -> tuple[dict, list[dict]]:
             keys.append({"keyId": cells[1], "algorithm": "Ed25519", "publicKeyHex": cells[2]})
     start = section.index("```json\n") + len("```json\n")
     return json.loads(section[start : section.index("\n```", start)]), keys
+
+
+def spec_revocation_response() -> dict:
+    """The Section 8.1 revocation response of ATP-SPEC.md, as an authority
+    sends it: revocations[], each entry with agentDid, and nextSince."""
+    text = SPEC.read_text(encoding="utf-8")
+    section = text[text.index("\n### 8.1 Trust Proof Revocation\n") :]
+    start = section.index("```json\n") + len("```json\n")
+    return json.loads(section[start : section.index("\n```", start)])
 
 
 def run_fixture(document: dict) -> atp.VerifyResult:
@@ -663,6 +675,97 @@ class RevocationTests(unittest.TestCase):
         self.assertEqual(atp.verify_revocation_list({"nextSince": "2026-03-22T15:00:00Z"}).category, "PARSE_ERROR")
 
 
+class WireRevocationTests(unittest.TestCase):
+    """The verifier applies a Section 8.1 response as the authority sends it:
+    the entry is found by its agentDid, and the response carries nextSince."""
+
+    def setUp(self):
+        self.signer = Signer()
+        self.keys = [self.signer.key()]
+        self.response = spec_revocation_response()
+        self.revoked = self.response["revocations"][0]["agentDid"]
+
+    def verify(self, proof, revocations):
+        return atp.verify_trust_proof(proof, self.keys, AUTHORITY, now=CLOCK, revocations=revocations)
+
+    def test_the_section_8_1_response_revokes_the_proof_of_its_agentDid(self):
+        self.assertEqual(self.response["nextSince"], "2026-03-22T15:00:00Z")
+        self.assertEqual(self.revoked, "did:opena2a:mcp_server:compromised-package")
+        proof = signed_proof(self.signer, did=self.revoked, trustLevel=2)
+        self.assertTrue(atp.verify_trust_proof(proof, self.keys, AUTHORITY, now=CLOCK).valid)
+        result = self.verify(proof, self.response)
+        self.assertEqual((result.valid, result.category), (False, "REVOKED"))
+        self.assertEqual(
+            result.reason,
+            "did:opena2a:mcp_server:compromised-package was revoked at 2026-03-22T15:00:00Z "
+            "(Section 8.1), reason security_incident",
+        )
+        self.assertIn("REVOKED", atp.CATEGORIES)
+        self.assertEqual(atp.find_revocation(self.response, self.revoked), self.response["revocations"][0])
+
+    def test_the_proof_of_another_agent_stays_valid(self):
+        proof = signed_proof(self.signer, trustLevel=2)
+        self.assertTrue(self.verify(proof, self.response).valid)
+        self.assertIsNone(atp.find_revocation(self.response, AGENT))
+        # A member named agentId, or a did under another name, revokes nothing: the wire member is agentDid.
+        entry = dict(self.response["revocations"][0], agentDid="did:opena2a:agent:another-agent", agentId=AGENT)
+        self.assertTrue(self.verify(proof, {**self.response, "revocations": [entry]}).valid)
+
+    def test_an_entry_applies_without_an_index_and_whatever_its_reason_holds(self):
+        proof = signed_proof(self.signer, did=self.revoked, trustLevel=2)
+        entry = {name: value for name, value in self.response["revocations"][0].items() if name != "transparencyLogIndex"}
+        for reason, shown in (
+            ("manual", "manual"),
+            ("x-operator_flag", "unspecified"),
+            ("Supply chain compromise detected", "unspecified"),
+            (7, "unspecified"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.verify(proof, {**self.response, "revocations": [{**entry, "reason": reason}]})
+                self.assertEqual(result.category, "REVOKED")
+                self.assertTrue(result.reason.endswith(f"reason {shown}"), result.reason)
+
+    def test_the_percent_encoded_and_unescaped_forms_of_one_did_are_one_agent(self):
+        unescaped, encoded = "did:opena2a:mcp_server:@scope/name", "did:opena2a:mcp_server:%40scope%2Fname"
+        entry = self.response["revocations"][0]
+        proof = signed_proof(self.signer, did=unescaped, trustLevel=2)
+        result = self.verify(proof, {**self.response, "revocations": [{**entry, "agentDid": encoded}]})
+        self.assertEqual(result.category, "REVOKED")
+        other = {**entry, "agentDid": "did:opena2a:mcp_server:%40scope%2Fnames"}
+        self.assertTrue(self.verify(proof, {**self.response, "revocations": [other]}).valid)
+
+    def test_a_page_without_entries_revokes_nothing_and_carries_its_cursor(self):
+        proof = signed_proof(self.signer, did=self.revoked, trustLevel=2)
+        empty = {"revocations": [], "nextSince": "2026-05-23T00:00:00Z"}
+        self.assertTrue(atp.verify_revocation_list(empty).valid)
+        self.assertTrue(self.verify(proof, empty).valid)
+        self.assertIsNone(atp.find_revocation(empty, self.revoked))
+
+    def test_a_response_the_verifier_cannot_read_keeps_no_agent_trusted(self):
+        proof = signed_proof(self.signer, trustLevel=2)
+        cases = [
+            ({"revocations": []}, "revocation response: nextSince is not an RFC 3339 date-time"),
+            ({"nextSince": "2026-03-22T15:00:00Z"}, "revocation response: revocations is missing or not an array"),
+            ([], "revocation response: the revocation response is not a JSON object"),
+            (
+                {**self.response, "revocations": [{**self.response["revocations"][0], "revokedAt": "2026-03-22 15:00:00"}]},
+                "revocation response: revocations[0].revokedAt is not an RFC 3339 date-time",
+            ),
+        ]
+        for body, reason in cases:
+            with self.subTest(reason=reason):
+                result = self.verify(proof, body)
+                self.assertEqual((result.category, result.reason), ("PARSE_ERROR", reason))
+                with self.assertRaises(ValueError):
+                    atp.find_revocation(body, AGENT)
+
+    def test_the_section_4_4_steps_come_before_revocation(self):
+        expired = signed_proof(self.signer, did=self.revoked, trustLevel=2, expiresAt="2026-05-23T18:00:00Z")
+        self.assertEqual(self.verify(expired, self.response).category, "EXPIRED")
+        forged = signed_proof(Signer(), did=self.revoked, trustLevel=2)
+        self.assertEqual(self.verify(forged, self.response).category, "SIGNATURE_INVALID")
+
+
 class DiscoveryTests(unittest.TestCase):
     def setUp(self):
         self.document = fixture("discovery-valid")["discoveryResponse"]
@@ -912,6 +1015,11 @@ class Authority(http.server.BaseHTTPRequestHandler):
         except ConnectionError:
             pass  # the client stopped reading, as it does past MAX_RESPONSE_BYTES
 
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.server.bodies.append((self.headers.get("Content-Type"), self.rfile.read(length)))
+        self.do_GET()
+
     def log_message(self, *args):
         pass
 
@@ -994,7 +1102,7 @@ def serve(
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     if context is not None:
         server.socket = context.wrap_socket(server.socket, server_side=True)
-    server.routes, server.requests = {}, []
+    server.routes, server.requests, server.bodies = {}, [], []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     test.addCleanup(server.server_close)
     test.addCleanup(server.shutdown)
@@ -1409,6 +1517,107 @@ class ClientTests(unittest.TestCase):
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
                     atp.AtpClient("https://authority.example", **{name: value})
         self.assertEqual(atp.AtpClient("https://authority.example", refresh_after=3600).refresh_after, 3600)
+
+
+class PackagesOnly(Authority):
+    """A batch endpoint that reads its agents under packages, not under the
+    agents member of Section 7.2, and refuses the Section 7.2 body."""
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        request = json.loads(self.rfile.read(length))
+        refused = (400, {"error": "packages array is required"})
+        self.server.routes = {"/api/v1/trust/batch": (200, {"results": []}) if "packages" in request else refused}
+        self.do_GET()
+
+
+class WireRequestTests(unittest.TestCase):
+    """The requests for a page of revocations (Section 8.1) and for a batch
+    (Section 7.2), and a proof verified against the page as it arrived. None
+    of them reads the client's copy of the discovery document."""
+
+    REVOCATIONS = "/api/v1/trust/revocations"
+    BATCH = "/api/v1/trust/batch"
+
+    def setUp(self):
+        self.server = serve(self, Authority)
+        self.client = atp.AtpClient(f"http://127.0.0.1:{self.server.server_address[1]}", timeout=5)
+        self.response = spec_revocation_response()
+
+    def test_a_page_arrives_with_its_cursor_and_revokes_the_proof_of_its_agentDid(self):
+        signer = Signer()
+        discovery = {
+            "authorityDid": AUTHORITY,
+            "version": "1.0",
+            "endpoints": {"trustProof": "/api/v1/trust/proof"},
+            "publicKeys": [signer.key(status="active", validFrom="2026-01-01T00:00:00Z")],
+        }
+        self.server.routes = {"/.well-known/atp": (200, discovery), self.REVOCATIONS: (200, self.response)}
+        page = self.client.get_revocations("2026-01-01T00:00:00Z")
+        self.assertEqual(page, self.response)
+        self.assertEqual(self.server.requests, [self.REVOCATIONS + "?since=2026-01-01T00:00:00Z"])
+        self.server.requests.clear()
+        revoked = signed_proof(signer, did=page["revocations"][0]["agentDid"], trustLevel=2)
+        self.assertTrue(self.client.verify(revoked, now=CLOCK).valid, "revocation is not checked without a page")
+        result = self.client.verify(revoked, now=CLOCK, revocations=page)
+        self.assertEqual(result.category, "REVOKED")
+        self.assertTrue(self.client.verify(signed_proof(signer, trustLevel=2), now=CLOCK, revocations=page).valid)
+        # The next request starts from the cursor of this page.
+        self.server.routes[self.REVOCATIONS] = (200, {"revocations": [], "nextSince": page["nextSince"]})
+        following = self.client.get_revocations(page["nextSince"])
+        self.assertEqual(following, {"revocations": [], "nextSince": "2026-03-22T15:00:00Z"})
+        self.assertEqual(self.server.requests[-1], self.REVOCATIONS + "?since=2026-03-22T15:00:00Z")
+
+    def test_a_page_without_its_cursor_raises_also_when_it_has_no_entries(self):
+        for body in ({"revocations": []}, {"revocations": self.response["revocations"]}):
+            self.server.routes = {self.REVOCATIONS: (200, body)}
+            with self.subTest(body=body), self.assertRaisesRegex(
+                atp.AtpError, "did not answer with a Section 8.1 revocation response: nextSince is not"
+            ):
+                self.client.get_revocations("2026-01-01T00:00:00Z")
+
+    def test_since_is_an_rfc_3339_string_or_an_aware_datetime(self):
+        self.server.routes = {self.REVOCATIONS: (200, self.response)}
+        self.client.get_revocations(datetime(2026, 3, 22, 9, 0, 0, 250000, tzinfo=timezone(timedelta(hours=-6))))
+        self.client.get_revocations("2026-03-22T09:00:00.25-06:00")
+        sent = [urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["since"] for path in self.server.requests]
+        self.assertEqual(sent, [["2026-03-22T15:00:00Z"], ["2026-03-22T09:00:00.25-06:00"]])
+        for since in ("2026-03-22", "2026-03-22 15:00:00", "", datetime(2026, 3, 22), None, 1774191600):
+            with self.subTest(since=since), self.assertRaises(ValueError):
+                self.client.get_revocations(since)
+        self.assertEqual(len(self.server.requests), 2, "a since the client refuses sends no request")
+
+    def test_a_batch_request_names_its_agents_as_section_7_2_does(self):
+        answer = {"results": [{"did": AGENT, "trustLevel": 2, "verdict": "listed"}], "total": 1}
+        self.server.routes = {self.BATCH: (200, answer)}
+        dids = ["did:opena2a:mcp_server:server-a", "did:opena2a:agent:agent-b", "did:opena2a:skill:skill-c"]
+        self.assertEqual(self.client.get_trust_batch(dids), answer)
+        self.assertEqual(self.server.requests, [self.BATCH])
+        content_type, sent = self.server.bodies[0]
+        self.assertEqual(content_type, "application/json")
+        self.assertEqual(json.loads(sent), {"agents": [{"did": did} for did in dids]})
+        text = SPEC.read_text(encoding="utf-8")
+        section = text[text.index("\n### 7.2 Batch Queries\n") :]
+        example = section[section.index("{\n") : section.index("\n```\n\nMaximum")]
+        self.assertEqual(json.loads(sent), json.loads(example), "the body of the Section 7.2 example")
+
+    def test_a_batch_endpoint_that_refuses_the_agents_body_raises_with_its_status(self):
+        server = serve(self, PackagesOnly)
+        client = atp.AtpClient(f"http://127.0.0.1:{server.server_address[1]}", timeout=5)
+        with self.assertRaisesRegex(atp.AtpError, "POST /api/v1/trust/batch answered HTTP 400") as raised:
+            client.get_trust_batch([AGENT])
+        self.assertEqual(raised.exception.status, 400)
+
+    def test_a_batch_request_names_from_1_to_100_agents(self):
+        self.server.routes = {self.BATCH: (200, {"results": [], "total": 0})}
+        hundred = [f"did:opena2a:agent:agent-{number}" for number in range(atp.MAX_BATCH_AGENTS)]
+        self.client.get_trust_batch(hundred)
+        self.assertEqual(len(json.loads(self.server.bodies[0][1])["agents"]), 100)
+        refused = ([], hundred + [AGENT], [AGENT, ""], [AGENT, None], ["did:opena2a:mcp_server:%40scope%2Fname"])
+        for dids in refused:
+            with self.subTest(dids=dids[-1:]), self.assertRaises(ValueError):
+                self.client.get_trust_batch(dids)
+        self.assertEqual(len(self.server.requests), 1, "a batch the client refuses sends no request")
 
 
 if __name__ == "__main__":

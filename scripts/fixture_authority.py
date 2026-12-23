@@ -5,7 +5,13 @@ It serves the specification's own examples: the Section 7.1 discovery
 document, the Section 3.2 DID document, the Section 4.2 trust proof (issued
 for the requested DID, re-dated to the current time so it has not expired), a
 verification result, the Section 5.1 log entry, and the Section 8.1
-revocation response.
+revocation response. A revocation request with `since` gets the page of that
+cursor: the entries of the example revoked at or after it, and `nextSince`,
+which a page without entries carries too (the `since` it was asked with, so
+the reader's cursor stays where it is). It answers the Section 7.2 batch
+request, `{"agents": [{"did": ...}]}` with 1 to 100 agents, with the trust
+fields of the Section 4.2 example for each DID, and any other body, such as
+one that names its agents under `packages`, with HTTP 400.
 
 `overrides` changes what one endpoint serves, so a test can remove or corrupt
 one member and expect the test that checks it to fail. Keys are the endpoint
@@ -20,6 +26,7 @@ and when it cannot listen on the port, as when another process holds it.
 """
 import copy
 import json
+import re
 import socket
 import sys
 import threading
@@ -42,8 +49,63 @@ EXAMPLES = {
 }
 
 
+MAX_BATCH_AGENTS = 100  # Section 7.2
+BATCH_MEMBERS = ("trustLevel", "trustScore", "verdict")
+BATCH_REFUSAL = (
+    "agents is required: an array of 1 to 100 objects, each with a did (ATP-SPEC.md Section 7.2)"
+)
+RFC3339 = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
 def timestamp(when: datetime) -> str:
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def instant(text):
+    """The time an RFC 3339 date-time names, or None when text is not one."""
+    match = RFC3339.fullmatch(text) if isinstance(text, str) else None
+    if match is None:
+        return None
+    seconds, fraction, zone = match.groups()
+    try:
+        whole = datetime.fromisoformat(seconds + ("+00:00" if zone == "Z" else zone))
+        return whole.astimezone(timezone.utc) + timedelta(seconds=float("0" + (fraction or ".0")))
+    except (ValueError, OverflowError):
+        return None
+
+
+def revocation_page(response: dict, since: str):
+    """The Section 8.1 page for the cursor since: the entries of response
+    revoked at or after it, and nextSince. A page without entries carries
+    nextSince as well, the since it was asked with. None when since is not an
+    RFC 3339 date-time."""
+    cursor = instant(since)
+    if cursor is None:
+        return None
+    page = [
+        entry for entry in response["revocations"] if (instant(entry.get("revokedAt")) or cursor) >= cursor
+    ]
+    return {"revocations": page, "nextSince": response["nextSince"] if page else since}
+
+
+def batch_agents(request: bytes):
+    """The DIDs a Section 7.2 batch request names, in order: the did of each
+    entry of its agents array. None when the request is not that body: not a
+    JSON object, without an agents array of 1 to MAX_BATCH_AGENTS objects, or
+    with an entry whose did is not a non-empty string."""
+    try:
+        body = json.loads(request)
+    except ValueError:
+        return None
+    agents = body.get("agents") if isinstance(body, dict) else None
+    if not isinstance(agents, list) or not 1 <= len(agents) <= MAX_BATCH_AGENTS:
+        return None
+    dids = [entry.get("did") if isinstance(entry, dict) else None for entry in agents]
+    if not all(isinstance(did, str) and did for did in dids):
+        return None
+    return dids
 
 
 class CannotServe(Exception):
@@ -88,13 +150,24 @@ class FixtureAuthority(ThreadingHTTPServer):
         self.requests = []
         self.url = f"http://{f'[{host}]' if ipv6 else host}:{self.server_address[1]}"
 
-    def body(self, endpoint: str, query: dict):
+    def body(self, endpoint: str, query: dict, request: bytes = b""):
         if endpoint == "verify":
             body = {"valid": True}
         elif endpoint == "log":
             body = {"entries": [copy.deepcopy(self.examples["log"])]}
+        elif endpoint == "batch":
+            dids = batch_agents(request)
+            if dids is None:
+                return 400, json.dumps({"error": BATCH_REFUSAL})
+            proof = self.examples["proof"]
+            results = [{"did": did, **{name: proof[name] for name in BATCH_MEMBERS}} for did in dids]
+            body = {"results": results, "total": len(results)}
         else:
             body = copy.deepcopy(self.examples[endpoint])
+        if endpoint == "revocations" and "since" in query:
+            body = revocation_page(body, query["since"][0])
+            if body is None:
+                return 400, json.dumps({"error": "since is not an RFC 3339 date-time"})
         did = query.get("did", [""])[0]
         if endpoint == "proof":
             now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -118,12 +191,21 @@ class Handler(BaseHTTPRequestHandler):
         "/api/v1/trust/revocations": "revocations",
     }
 
-    def respond(self, endpoint):
+    POSTS = {
+        "/api/v1/trust/verify": "verify",
+        "/api/v1/trust/batch": "batch",
+    }
+
+    def query(self) -> dict:
+        """The parameters of the request's query, one with an empty value among them."""
+        return parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+
+    def respond(self, endpoint, request: bytes = b""):
         self.server.requests.append(f"{self.command} {self.path}")
         if endpoint is None:
             status, body = 404, ""
         else:
-            status, body = self.server.body(endpoint, parse_qs(urlsplit(self.path).query))
+            status, body = self.server.body(endpoint, self.query(), request)
         data = body.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -139,9 +221,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(self.ROUTES.get(path))
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        path = urlsplit(self.path).path
-        self.respond("verify" if path == "/api/v1/trust/verify" else None)
+        request = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.respond(self.POSTS.get(urlsplit(self.path).path), request)
 
     def log_message(self, format, *args):
         pass

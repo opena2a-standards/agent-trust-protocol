@@ -1,14 +1,18 @@
 """Client for the Agent Trust Protocol (ATP-SPEC.md in this repository).
 
-AtpClient fetches a trust authority's discovery document (Section 7.1) and its
-trust proofs (Section 4.5). The verify functions make no network call: they
+AtpClient fetches a trust authority's discovery document (Section 7.1), its
+trust proofs (Section 4.5), a page of its revocations (Section 8.1) and a
+batch answer for several agents (Section 7.2). The verify functions make no
+network call: they
 check a trust proof (Section 4.4 steps 1 to 5, except the issuer key set count
 of step 4, and step 7 when given the second authorities the verifier knows), a
 discovery document (Section 7.1), a signed tree head (Section 5.6), an
 inclusion proof (Section 5.4), a consistency proof (Section 5.5) and a
 revocation response (Section 8.1). Each returns a VerifyResult; a rejected
 input carries one of CATEGORIES and a reason that names the member or the step
-that failed. The client does not count an issuer key set (Section 7.1.1), so
+that failed. verify_trust_proof, given a revocation response, also rejects a
+proof whose agent an entry of the response revokes, by the entry's agentDid.
+The client does not count an issuer key set (Section 7.1.1), so
 verify_discovery, and AtpClient.verify with it, refuse a discovery document
 that declares one.
 """
@@ -44,13 +48,16 @@ except ImportError:  # cryptography releases before 47 have no ML-DSA
 
 __all__ = [
     "CATEGORIES",
+    "MAX_BATCH_AGENTS",
     "MAX_DISCOVERY_AGE",
     "MAX_RESPONSE_BYTES",
+    "REVOCATION_REASONS",
     "VERDICTS",
     "AtpClient",
     "AtpError",
     "VerifyResult",
     "canonical_string",
+    "find_revocation",
     "verify_consistency_proof",
     "verify_discovery",
     "verify_inclusion_proof",
@@ -66,7 +73,17 @@ CATEGORIES = (
     "SIGNATURE_INVALID",
     "SEMANTIC_INVALID",
     "PROOF_INVALID",
+    "REVOKED",
 )
+# The Section 8.1.1 codes; an entry with any other reason is processed as "unspecified".
+REVOCATION_REASONS = (
+    "unspecified",
+    "content_hash_violation",
+    "security_incident",
+    "manual",
+    "expiry_reissuance_failed",
+)
+MAX_BATCH_AGENTS = 100  # Section 7.2
 VERDICTS = ("passed", "warning", "blocked", "listed", "verified", "unknown")
 KEY_SIZES = {"Ed25519": 32, "ML-DSA-65": 1952}
 KEY_STATUSES = ("active", "retired", "revoked")
@@ -437,6 +454,7 @@ def verify_trust_proof(
     *,
     now: datetime | str | None = None,
     second_authorities: Mapping[str, Iterable[Any]] | None = None,
+    revocations: Any = None,
 ) -> VerifyResult:
     """Section 4.4 steps 1 to 5, offline, in order: expiry, issuer, key lookup,
     signatures, semantic validation; then step 7 when second_authorities is
@@ -454,6 +472,15 @@ def verify_trust_proof(
     shares no public key with the entries of keys whose keyId names
     issuerDid. Without second_authorities, step 7 is not checked.
 
+    revocations is a Section 8.1 revocation response as the authority sent it
+    (revocations[] and nextSince), such as AtpClient.get_revocations returns.
+    A proof that passes the steps above is then rejected with REVOKED when an
+    entry's agentDid is the proof's did (find_revocation), whether or not the
+    entry carries a transparencyLogIndex and whatever its reason holds, and
+    with PARSE_ERROR when verify_revocation_list rejects the response, so a
+    response the verifier cannot read keeps no agent trusted. Without
+    revocations, revocation is not checked.
+
     A Sigstore co-signature (Section 4.3.1) is not verified, so step 4 rejects
     a proof that carries one. The issuer key set count of step 4 (Section
     7.1.1) is not applied: pass only the keys of an authority whose discovery
@@ -464,7 +491,14 @@ def verify_trust_proof(
     second = None
     if second_authorities is not None:
         second = {did: list(entries) for did, entries in second_authorities.items()}
-    return _outcome(lambda: _check_trust_proof(proof, list(keys), _trusted(trusted_issuers), clock, second))
+    key_list, trusted = list(keys), _trusted(trusted_issuers)
+
+    def check() -> None:
+        _check_trust_proof(proof, key_list, trusted, clock, second)
+        if revocations is not None:
+            _check_not_revoked(proof["did"], revocations)
+
+    return _outcome(check)
 
 
 def _check_trust_proof(
@@ -806,6 +840,53 @@ def _check_revocation_list(body: Any) -> None:
             _integer(entry["transparencyLogIndex"], f"{name}.transparencyLogIndex", minimum=0)
 
 
+def _same_agent(left: str, right: str) -> bool:
+    """Whether two agent identifiers name one agent: equal as written, or
+    equal once each that did:opena2a Section 3.1.2 gives an unescaped form is
+    in that form, so the percent-encoded and unescaped forms of one DID
+    compare equal (Section 3.1)."""
+    return left == right or (_unescaped_form(left) or left) == (_unescaped_form(right) or right)
+
+
+def _revocation_of(body: dict[str, Any], did: str) -> dict[str, Any] | None:
+    """The first entry of a checked revocation response whose agentDid is did."""
+    for entry in body["revocations"]:
+        if _same_agent(entry["agentDid"], did):
+            return entry
+    return None
+
+
+def find_revocation(body: Any, did: str) -> dict[str, Any] | None:
+    """The entry of a Section 8.1 revocation response that revokes the agent
+    did, or None when none does: the first entry whose agentDid is did, the
+    two compared as exact strings after the decoding of did:opena2a Section
+    3.1.2 (the normalization of its Section 3.3 is not applied). An entry
+    applies with or without a transparencyLogIndex and whatever its reason
+    holds. Raises ValueError, with the reason, for a response that
+    verify_revocation_list rejects: a response the client cannot read revokes
+    nothing and clears nothing."""
+    checked = verify_revocation_list(body)
+    if not checked.valid:
+        raise ValueError(checked.reason)
+    return _revocation_of(body, did)
+
+
+def _check_not_revoked(did: str, body: Any) -> None:
+    try:
+        _check_revocation_list(body)
+    except _Reject as rejection:
+        raise _Reject(rejection.category, f"revocation response: {rejection.reason}") from None
+    entry = _revocation_of(body, did)
+    if entry is None:
+        return
+    reason = entry["reason"]
+    code = reason if isinstance(reason, str) and reason in REVOCATION_REASONS else "unspecified"
+    raise _Reject(
+        "REVOKED",
+        f"{_shown(did)} was revoked at {_shown(entry['revokedAt'])} (Section 8.1), reason {code}",
+    )
+
+
 # Network
 
 
@@ -953,8 +1034,9 @@ class AtpClient:
     """A client of one trust authority, named by its base URL: an https URL,
     or an http URL whose host is a loopback address literal (Section 7.1).
 
-    get_trust_proof and get_discovery send requests; verify checks a proof
-    offline against the authority's discovery document. A request that has
+    get_trust_proof, get_discovery, get_revocations and get_trust_batch send
+    requests; verify checks a proof offline against the authority's discovery
+    document, and against a revocation response when given one. A request that has
     not finished within timeout seconds of its start raises AtpError, also
     when the authority keeps sending a byte at a time, and so does an answer
     body longer than MAX_RESPONSE_BYTES. A request under an http URL is sent
@@ -1069,13 +1151,65 @@ class AtpClient:
             raise AtpError(f"the authority did not answer with a trust proof for {did}")
         return proof
 
-    def verify(self, proof: Any, *, now: datetime | str | None = None) -> VerifyResult:
+    def get_revocations(self, since: datetime | str) -> dict[str, Any]:
+        """The Section 8.1 revocation response for the cursor since: the
+        revocations at or after it, and nextSince, the cursor of the next
+        request. since is a timezone-aware datetime, sent to the whole second,
+        or an RFC 3339 string, sent as written, such as the nextSince of the
+        last response. The response is returned as the authority sent it, with
+        agentDid in each entry: pass it to verify, or to find_revocation.
+
+        Raises AtpError for a response that verify_revocation_list rejects,
+        one without nextSince among them, also when revocations is empty: the
+        response is then not applied in part. Raises ValueError, before any
+        request is sent, for a since that is neither."""
+        if isinstance(since, str):
+            try:
+                _instant(since, "since")
+            except _Reject as rejection:
+                raise ValueError(rejection.reason) from None
+            cursor = since
+        elif isinstance(since, datetime) and since.utcoffset() is not None:
+            cursor = _canonical_time(_clock(since))
+        else:
+            raise ValueError("since must be a timezone-aware datetime or an RFC 3339 string")
+        body, _ = self._get("/api/v1/trust/revocations?since=" + urllib.parse.quote(cursor, safe=":"))
+        checked = verify_revocation_list(body)
+        if not checked.valid:
+            raise AtpError(f"the authority did not answer with a Section 8.1 revocation response: {checked.reason}")
+        return body
+
+    def get_trust_batch(self, dids: Iterable[str]) -> Any:
+        """The authority's answer to the Section 7.2 batch request for dids,
+        sent as {"agents": [{"did": ...}, ...]} in the order given. Section
+        7.2 defines the request and not the answer, which is returned as the
+        JSON the authority sent: it is a query result, not a signed proof.
+
+        Raises ValueError, before any request is sent, for no did or more than
+        MAX_BATCH_AGENTS, for a did that is not a non-empty string, and for a
+        did that holds a %, as get_trust_proof does. Raises AtpError when the
+        authority refuses the request, with its HTTP status."""
+        agents = [dids] if isinstance(dids, str) else list(dids)
+        if not 1 <= len(agents) <= MAX_BATCH_AGENTS:
+            raise ValueError(f"a batch request names from 1 to {MAX_BATCH_AGENTS} agents (Section 7.2)")
+        for did in agents:
+            if not isinstance(did, str) or not did:
+                raise ValueError("each did of a batch request must be a non-empty string")
+            _refuse_percent_encoded(did)
+        body, _ = self._request("POST", "/api/v1/trust/batch", {"agents": [{"did": did} for did in agents]})
+        return body
+
+    def verify(
+        self, proof: Any, *, now: datetime | str | None = None, revocations: Any = None
+    ) -> VerifyResult:
         """verify_trust_proof against this authority: its discovery document's
         publicKeys, and its authorityDid as the one trusted issuer. A discovery
         document that verify_discovery refuses, one that declares an issuer
         key set among them, rejects the proof with that category. Step 7 is
         not applied, and a signature whose key the document does not list is
-        rejected at step 3.
+        rejected at step 3. With revocations, a Section 8.1 revocation response
+        such as get_revocations returns, a proof whose did an entry revokes is
+        rejected with REVOKED, as verify_trust_proof describes.
 
         When get_discovery raises AtpError, verify raises it instead of
         returning a result: the proof is then unverified, which is not a
@@ -1084,16 +1218,28 @@ class AtpClient:
         checked = verify_discovery(discovery)
         if not checked.valid:
             return VerifyResult(False, checked.category, f"discovery document: {checked.reason}")
-        return verify_trust_proof(proof, discovery["publicKeys"], discovery["authorityDid"], now=now)
+        return verify_trust_proof(
+            proof, discovery["publicKeys"], discovery["authorityDid"], now=now, revocations=revocations
+        )
 
     def _get(self, path: str) -> tuple[Any, Any]:
         """The JSON body of the answer to GET path, and the answer's headers."""
+        return self._request("GET", path)
+
+    def _request(self, method: str, path: str, body: Any = None) -> tuple[Any, Any]:
+        """The JSON body of the answer to a method request for path, and the
+        answer's headers. body, when given, is sent as JSON."""
         exchange = _Exchange()
         handlers: list[Any] = [_NoRedirect, _HTTPHandler(exchange), _HTTPSHandler(exchange, self._tls)]
         if self._direct:
             handlers.append(urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(*handlers)
-        request = urllib.request.Request(self.base_url + path, headers={"Accept": "application/json"})
+        headers = {"Accept": "application/json"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("ascii")
+        request = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         worker = threading.Thread(target=exchange.run, args=(opener, request, self.timeout), daemon=True)
         worker.start()
         try:
@@ -1102,26 +1248,26 @@ class AtpClient:
             if not exchange.done.is_set():
                 exchange.abandon()
         if not finished:
-            raise AtpError(f"GET {path} did not finish within the {self.timeout}-second timeout")
+            raise AtpError(f"{method} {path} did not finish within the {self.timeout}-second timeout")
         outcome = exchange.outcome
         if isinstance(outcome, (OSError, http.client.HTTPException)):
-            raise AtpError(f"GET {path} failed: {getattr(outcome, 'reason', outcome)}") from None
+            raise AtpError(f"{method} {path} failed: {getattr(outcome, 'reason', outcome)}") from None
         if isinstance(outcome, BaseException):
             raise outcome
         status, headers, raw = outcome
         if not 200 <= status < 300:
             note = "; redirects are not followed" if 300 <= status < 400 else ""
-            raise AtpError(f"GET {path} answered HTTP {status}{note}", status)
+            raise AtpError(f"{method} {path} answered HTTP {status}{note}", status)
         if len(raw) > MAX_RESPONSE_BYTES:
-            raise AtpError(f"GET {path} answered with a body longer than {MAX_RESPONSE_BYTES} bytes")
+            raise AtpError(f"{method} {path} answered with a body longer than {MAX_RESPONSE_BYTES} bytes")
         try:
             return json.loads(raw, parse_constant=_no_constant), headers
         except ValueError:
-            raise AtpError(f"GET {path} did not answer with JSON") from None
+            raise AtpError(f"{method} {path} did not answer with JSON") from None
         except RecursionError:
             # json.loads raises RecursionError, not ValueError, for a body whose arrays or objects are
             # nested more deeply than it can follow, whether or not the body is JSON.
             raise AtpError(
-                f"GET {path} did not answer with JSON that the client can read: "
+                f"{method} {path} did not answer with JSON that the client can read: "
                 "its arrays or objects are nested too deeply"
             ) from None
