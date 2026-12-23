@@ -2,7 +2,8 @@
 
 Two clients for the [Agent Trust Protocol](../ATP-SPEC.md), one in Python and one in
 TypeScript: each fetches a trust proof from an authority and verifies it offline, with the
-issuer keys of the authority's discovery document. Neither is published to a package index;
+issuer keys of the authority's discovery document, and against the authority's revocation
+response when given it. Neither is published to a package index;
 install one from a checkout of this repository.
 
 ## Python
@@ -25,7 +26,9 @@ if not result.valid:
     raise SystemExit(f"{result.category}: {result.reason}")
 ```
 
-`AtpClient` sends two kinds of request: `get_discovery()` reads `/.well-known/atp` (and
+`AtpClient` sends four kinds of request, the last two described under
+[Revocations and batch requests](#revocations-and-batch-requests): `get_discovery()` reads
+`/.well-known/atp` (and
 `/.well-known/opena2a` when the first answers 404), and `get_trust_proof(did)` reads
 `/api/v1/trust/proof?did=...`, takes the proof from under `proof` when the authority wraps
 it, and raises `AtpError` for a proof about another DID. It compares the proof's `did` with
@@ -67,7 +70,7 @@ The verify functions make no request:
 
 | Function | Checks | Section |
 |---|---|---|
-| `verify_trust_proof(proof, keys, trusted_issuers, now=None, second_authorities=None)` | Steps 1 to 5 in order, without the issuer key set count of step 4: expiry, issuer, key lookup by `keyId`, every signature over the canonical string (Ed25519 and ML-DSA-65), at least one Ed25519 signature by a key of `issuerDid`, then trust level, score, verdict and the 24-hour window; then step 7 when `second_authorities` is given | 4.3, 4.4 |
+| `verify_trust_proof(proof, keys, trusted_issuers, now=None, second_authorities=None, revocations=None)` | Steps 1 to 5 in order, without the issuer key set count of step 4: expiry, issuer, key lookup by `keyId`, every signature over the canonical string (Ed25519 and ML-DSA-65), at least one Ed25519 signature by a key of `issuerDid`, then trust level, score, verdict and the 24-hour window; then step 7 when `second_authorities` is given; then revocation of the proof's `did` when `revocations` is given | 4.3, 4.4, 8.1 |
 | `verify_discovery(document, trusted_issuers=None)` | The members a verifier reads, each `endpoints` value a path that starts with `/` and holds no `#`, whitespace or control character, and each key's size for its algorithm; a document that carries `issuerKeySet` is refused | 7.1, 7.1.1 |
 | `verify_signed_tree_head(sth, keys)` | The Ed25519 signature over the 32 root-hash bytes | 5.6 |
 | `verify_inclusion_proof(proof, keys)` | The tree head, then the RFC 9162 Section 2.1.3.2 root | 5.4 |
@@ -75,8 +78,8 @@ The verify functions make no request:
 | `verify_revocation_list(body)` | Required members and RFC 3339 timestamps; an unrecognised `reason` is accepted | 8.1 |
 
 Each returns a `VerifyResult`: `valid`, and for a rejection a `category` (`PARSE_ERROR`,
-`EXPIRED`, `UNTRUSTED_ISSUER`, `SIGNATURE_INVALID`, `SEMANTIC_INVALID` or `PROOF_INVALID`) and
-a `reason` naming the member or step. `canonical_string(proof)` returns the Section 4.3 string.
+`EXPIRED`, `UNTRUSTED_ISSUER`, `SIGNATURE_INVALID`, `SEMANTIC_INVALID`, `PROOF_INVALID` or
+`REVOKED`) and a `reason` naming the member or step. `canonical_string(proof)` returns the Section 4.3 string.
 Text the reason takes from the input, such as a DID, a `keyId` or a `verdict`, is unchanged
 when it is printable ASCII without a space, a quote or a backslash, and in JSON string form
 otherwise, so a control character in it is escaped. An `endpoints` member name is written
@@ -95,6 +98,40 @@ count of step 4 (Section 7.1.1). Since the specification forbids ignoring a set,
 `verify_trust_proof` receives keys without the set: pass it only the keys of an authority whose
 discovery document has no `issuerKeySet`. `verify_inclusion_proof` checks the proof it is
 given; tying its `leafHash` to a trust proof (Section 5.2) is the caller's.
+
+### Revocations and batch requests
+
+`get_revocations(since)` reads `/api/v1/trust/revocations?since=...` and returns the Section
+8.1 response as the authority sent it: `revocations`, each entry naming its agent in
+`agentDid`, and `nextSince`, the cursor of the next request. `since` is an RFC 3339 string,
+sent as written, or a timezone-aware `datetime`, sent to the whole second. The client raises
+`AtpError` for a response `verify_revocation_list` rejects, so a response without `nextSince`
+is refused also when its `revocations` is empty, and none is applied in part.
+
+```python
+page = client.get_revocations("2026-03-22T00:00:00Z")
+result = client.verify(proof, revocations=page)  # REVOKED when an entry's agentDid is the proof's did
+cursor = page["nextSince"]  # the since of the next request
+```
+
+`verify` and `verify_trust_proof` take that response as `revocations`. A proof that passes
+the Section 4.4 steps is then rejected with `REVOKED` when an entry's `agentDid` is the
+proof's `did`, whether or not the entry carries a `transparencyLogIndex` and whatever its
+`reason` holds; the reason of the rejection names the entry's `revokedAt` and its Section
+8.1.1 code, `unspecified` for any other value. A response the client cannot read rejects the
+proof with `PARSE_ERROR`, so it keeps no agent trusted. Without `revocations`, revocation is
+not checked. `find_revocation(body, did)` returns the entry that revokes `did`, or `None`. The
+two identifiers are compared as exact strings after the decoding of did:opena2a Section
+3.1.2, so the percent-encoded and unescaped forms of one DID are one agent; the normalization
+of did:opena2a Section 3.3, which ATP Section 3.1 also names, is not applied. The client
+keeps no revocations between calls: the caller holds the pages and the cursor.
+
+`get_trust_batch(dids)` sends the Section 7.2 request, `POST /api/v1/trust/batch` with
+`{"agents": [{"did": ...}]}`, for 1 to 100 DIDs (`MAX_BATCH_AGENTS`), and returns the JSON
+the authority answers with; Section 7.2 defines the request and not the answer, which is a
+query result, not a signed proof. It raises `ValueError` before any request for no DID, more
+than 100, or a `did` that holds a `%`, and `AtpError` with the HTTP status when the authority
+refuses the body.
 
 ### Two authorities (conformance Level 3)
 
@@ -157,8 +194,12 @@ const result = await client.verify(proof); // no request beyond the discovery do
 if (!result.valid) throw new Error(`${result.category}: ${result.reason}`);
 ```
 
-It has the Python client's functions, named in camelCase, and sends the same two kinds of
-request. `getDiscovery()`, `getTrustProof(did)` and `verify(proof, { now })` return promises;
+It has the Python client's functions, named in camelCase, and sends the same four kinds of
+request. `getDiscovery()`, `getTrustProof(did)`, `getRevocations(since)`,
+`getTrustBatch(dids)` and `verify(proof, { now, revocations })` return promises;
+`getRevocations` takes an RFC 3339 string or a `Date`, `verifyTrustProof` takes the
+revocation response as `options.revocations`, and `findRevocation(body, did)` returns the
+entry or `null` and throws a `TypeError` where `find_revocation` raises `ValueError`;
 `verifyTrustProof(proof, keys, trustedIssuers, { now })`, `verifyDiscovery(document,
 trustedIssuers)`, `verifySignedTreeHead(sth, keys)`, `verifyInclusionProof(proof, keys)`,
 `verifyConsistencyProof(proof, keys)` and `verifyRevocationList(body)` make the checks of the
@@ -209,7 +250,11 @@ string there, where `verify_discovery` requires a path that starts with `/` and 
 `24187d4538b4c32263e293d21ae29834792a3888`, with its `MANIFEST.sha256`. The tests of each
 client check each copy against that manifest, then check that every fixture gets the verdict
 and reject category it pins. The other tests sign proofs, tree heads and trees with keys they
-generate, and run the client against a local server on 127.0.0.1. One reads the Section 4.4.1
+generate, and run the client against a local server on 127.0.0.1. The revocation tests read
+the Section 8.1 response from `ATP-SPEC.md`, with its `nextSince` and `agentDid`, apply it to a
+proof in the verifier and request it from the local server, with a page without entries and
+the Section 7.2 batch body; they are apart from the tests of the client's copy of the
+discovery document. One reads the Section 4.4.1
 proof and its key table from `ATP-SPEC.md`: the proof verifies with the co-signer's key in
 `second_authorities`, and fails step 7 without the co-signer's entry.
 

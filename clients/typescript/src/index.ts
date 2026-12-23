@@ -1,14 +1,17 @@
 /**
  * Client for the Agent Trust Protocol (ATP-SPEC.md in this repository).
  *
- * AtpClient fetches a trust authority's discovery document (Section 7.1) and
- * its trust proofs (Section 4.5). The verify functions make no network call:
- * they check a trust proof (Section 4.4 steps 1 to 5, except the issuer key set
+ * AtpClient fetches a trust authority's discovery document (Section 7.1), its
+ * trust proofs (Section 4.5), a page of its revocations (Section 8.1) and a
+ * batch answer for several agents (Section 7.2). The verify functions make no
+ * network call: they check a trust proof (Section 4.4 steps 1 to 5, except the issuer key set
  * count of step 4), a discovery document (Section 7.1), a signed tree head
  * (Section 5.6), an inclusion proof (Section 5.4), a consistency proof (Section
  * 5.5) and a revocation response (Section 8.1). Each returns a VerifyResult; a
  * rejected input carries one of CATEGORIES and a reason that names the member
- * or the step that failed. The client does not count an issuer key set
+ * or the step that failed. verifyTrustProof, given a revocation response, also
+ * rejects a proof whose agent an entry of the response revokes, by the entry's
+ * agentDid. The client does not count an issuer key set
  * (Section 7.1.1), so verifyDiscovery, and AtpClient.verify with it, refuse a
  * discovery document that declares one. Its functions are those of the Python
  * client in clients/python, named in camelCase, without two of that client's
@@ -26,7 +29,18 @@ export const CATEGORIES = [
   "SIGNATURE_INVALID",
   "SEMANTIC_INVALID",
   "PROOF_INVALID",
+  "REVOKED",
 ] as const;
+/** The Section 8.1.1 codes; an entry with any other reason is processed as "unspecified". */
+export const REVOCATION_REASONS = [
+  "unspecified",
+  "content_hash_violation",
+  "security_incident",
+  "manual",
+  "expiry_reissuance_failed",
+] as const;
+/** The most agents a batch request names (Section 7.2). */
+export const MAX_BATCH_AGENTS = 100;
 export const VERDICTS = ["passed", "warning", "blocked", "listed", "verified", "unknown"] as const;
 /** The maximum age of a copy of the discovery document (Section 7.1), 3600 seconds, in milliseconds. */
 export const MAX_DISCOVERY_AGE_MS = 3_600_000;
@@ -52,9 +66,15 @@ export interface VerifyResult {
   readonly reason: string;
 }
 
-/** now is the clock of Section 4.4 step 1: a Date or an RFC 3339 string, the current time when absent. */
+/**
+ * now is the clock of Section 4.4 step 1: a Date or an RFC 3339 string, the
+ * current time when absent. revocations is a Section 8.1 revocation response
+ * as the authority sent it (revocations[] and nextSince), such as
+ * AtpClient.getRevocations returns; when absent, revocation is not checked.
+ */
 export interface VerifyOptions {
   readonly now?: Date | string | undefined;
+  readonly revocations?: unknown;
 }
 
 export interface AtpClientOptions {
@@ -523,6 +543,12 @@ export function canonicalString(proof: unknown): string {
  * (Section 7.1.1) is not applied: pass only the keys of an authority whose
  * discovery document carries no issuerKeySet, which verifyDiscovery checks.
  * Throws a TypeError for a now that is not a valid Date or an RFC 3339 string.
+ *
+ * With options.revocations, a proof that passes the steps above is rejected
+ * with REVOKED when an entry's agentDid is the proof's did (findRevocation),
+ * whether or not the entry carries a transparencyLogIndex and whatever its
+ * reason holds, and with PARSE_ERROR when verifyRevocationList rejects the
+ * response, so a response the verifier cannot read keeps no agent trusted.
  */
 export function verifyTrustProof(
   proof: unknown,
@@ -533,7 +559,13 @@ export function verifyTrustProof(
   const now = clock(options.now);
   const keyList = Array.from(keys);
   const trusted = trustedSet(trustedIssuers);
-  return outcome(() => checkTrustProof(proof, keyList, trusted, now));
+  return outcome(() => {
+    checkTrustProof(proof, keyList, trusted, now);
+    if (options.revocations !== undefined) {
+      // checkTrustProof has checked that did is a string.
+      checkNotRevoked(member(proofObject(proof), "did") as string, options.revocations);
+    }
+  });
 }
 
 function checkTrustProof(proof: unknown, keys: readonly unknown[], trusted: ReadonlySet<string>, now: bigint): void {
@@ -888,6 +920,57 @@ function checkRevocationList(body: unknown): void {
   }
 }
 
+/**
+ * Whether two agent identifiers name one agent: equal as written, or equal
+ * once each that did:opena2a Section 3.1.2 gives an unescaped form is in that
+ * form, so the percent-encoded and unescaped forms of one DID compare equal
+ * (Section 3.1).
+ */
+function sameAgent(left: string, right: string): boolean {
+  return left === right || (unescapedForm(left) ?? left) === (unescapedForm(right) ?? right);
+}
+
+/** The first entry of a checked revocation response whose agentDid is did. */
+function revocationOf(body: JsonObject, did: string): JsonObject | null {
+  for (const entry of member(body, "revocations") as JsonObject[]) {
+    if (sameAgent(member(entry, "agentDid") as string, did)) return entry;
+  }
+  return null;
+}
+
+/**
+ * The entry of a Section 8.1 revocation response that revokes the agent did,
+ * or null when none does: the first entry whose agentDid is did, the two
+ * compared as exact strings after the decoding of did:opena2a Section 3.1.2
+ * (the normalization of its Section 3.3 is not applied). An entry applies
+ * with or without a transparencyLogIndex and whatever its reason holds.
+ * Throws a TypeError, with the reason, for a response that
+ * verifyRevocationList rejects: a response the client cannot read revokes
+ * nothing and clears nothing.
+ */
+export function findRevocation(body: unknown, did: string): JsonObject | null {
+  const checked = verifyRevocationList(body);
+  if (!checked.valid) throw new TypeError(checked.reason);
+  return revocationOf(body as JsonObject, did);
+}
+
+function checkNotRevoked(did: string, body: unknown): void {
+  try {
+    checkRevocationList(body);
+  } catch (error) {
+    if (error instanceof Reject) throw new Reject(error.category, `revocation response: ${error.reason}`);
+    throw error;
+  }
+  const entry = revocationOf(body as JsonObject, did);
+  if (entry === null) return;
+  const reason = member(entry, "reason");
+  const code = (REVOCATION_REASONS as readonly unknown[]).includes(reason) ? (reason as string) : "unspecified";
+  throw new Reject(
+    "REVOKED",
+    `${shown(did)} was revoked at ${shown(member(entry, "revokedAt") as string)} (Section 8.1), reason ${code}`,
+  );
+}
+
 // Network
 
 function failure(error: unknown): string {
@@ -931,7 +1014,7 @@ function ageSeconds(headers: Headers): number {
  * MAX_RESPONSE_BYTES. A longer body throws AtpError, and the client cancels
  * the rest of it.
  */
-async function boundedBody(response: Response, path: string): Promise<Buffer> {
+async function boundedBody(response: Response, sent: string): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   let length = 0;
   const reader = response.body?.getReader();
@@ -942,7 +1025,7 @@ async function boundedBody(response: Response, path: string): Promise<Buffer> {
       length += value.byteLength;
       if (length > MAX_RESPONSE_BYTES) {
         await reader.cancel().catch(() => undefined);
-        throw new AtpError(`GET ${path} answered with a body longer than ${MAX_RESPONSE_BYTES} bytes`);
+        throw new AtpError(`${sent} answered with a body longer than ${MAX_RESPONSE_BYTES} bytes`);
       }
       chunks.push(value);
     }
@@ -1128,10 +1211,77 @@ export class AtpClient {
   }
 
   /**
+   * The Section 8.1 revocation response for the cursor since: the revocations
+   * at or after it, and nextSince, the cursor of the next request. since is a
+   * Date, sent to the whole second, or an RFC 3339 string, sent as written,
+   * such as the nextSince of the last response. The response is returned as
+   * the authority sent it, with agentDid in each entry: pass it to verify as
+   * options.revocations, or to findRevocation.
+   *
+   * Rejects with AtpError for a response that verifyRevocationList rejects,
+   * one without nextSince among them, also when revocations is empty: the
+   * response is then not applied in part. Throws a TypeError, before any
+   * request is sent, for a since that is neither.
+   */
+  async getRevocations(since: Date | string): Promise<JsonObject> {
+    let cursor: string;
+    if (typeof since === "string") {
+      try {
+        instant(since, "since");
+      } catch (error) {
+        if (error instanceof Reject) throw new TypeError(error.reason);
+        throw error;
+      }
+      cursor = since;
+    } else if (since instanceof Date && !Number.isNaN(since.getTime())) {
+      cursor = canonicalTime(BigInt(since.getTime()) * 1000n);
+    } else {
+      throw new TypeError("since must be a valid Date or an RFC 3339 string");
+    }
+    const query = encodeURIComponent(cursor).replaceAll("%3A", ":");
+    const { body } = await this.#get(`/api/v1/trust/revocations?since=${query}`);
+    const checked = verifyRevocationList(body);
+    if (!checked.valid) {
+      throw new AtpError(`the authority did not answer with a Section 8.1 revocation response: ${checked.reason}`);
+    }
+    return body as JsonObject;
+  }
+
+  /**
+   * The authority's answer to the Section 7.2 batch request for dids, sent as
+   * {"agents": [{"did": ...}, ...]} in the order given. Section 7.2 defines
+   * the request and not the answer, which is returned as the JSON the
+   * authority sent: it is a query result, not a signed proof.
+   *
+   * Throws a TypeError, before any request is sent, for no did or more than
+   * MAX_BATCH_AGENTS, for a did that is not a non-empty string, and for a did
+   * that holds a lone surrogate or a %, as getTrustProof does. Rejects with
+   * AtpError when the authority refuses the request, with its HTTP status.
+   */
+  async getTrustBatch(dids: Iterable<string>): Promise<unknown> {
+    const agents: unknown[] = typeof dids === "string" ? [dids] : Array.from(dids);
+    if (agents.length < 1 || agents.length > MAX_BATCH_AGENTS) {
+      throw new TypeError(`a batch request names from 1 to ${MAX_BATCH_AGENTS} agents (Section 7.2)`);
+    }
+    for (const did of agents) {
+      if (typeof did !== "string" || did === "") {
+        throw new TypeError("each did of a batch request must be a non-empty string");
+      }
+      if (!did.isWellFormed()) throw new TypeError("did holds a lone surrogate, which UTF-8 cannot encode");
+      refusePercentEncoded(did);
+    }
+    const { body } = await this.#request("POST", "/api/v1/trust/batch", { agents: agents.map((did) => ({ did })) });
+    return body;
+  }
+
+  /**
    * verifyTrustProof against this authority: its discovery document's
    * publicKeys, and its authorityDid as the one trusted issuer. A discovery
    * document that verifyDiscovery refuses, one that declares an issuer key
-   * set among them, rejects the proof with that category.
+   * set among them, rejects the proof with that category. With
+   * options.revocations, a Section 8.1 revocation response such as
+   * getRevocations returns, a proof whose did an entry revokes is rejected
+   * with REVOKED, as verifyTrustProof describes.
    *
    * When getDiscovery rejects with AtpError, so does verify, instead of
    * returning a result: the proof is then unverified, which is not a Section
@@ -1147,30 +1297,41 @@ export class AtpClient {
   }
 
   /** The JSON body of the answer to GET path, and the answer's headers. */
-  async #get(path: string): Promise<Answer> {
+  #get(path: string): Promise<Answer> {
+    return this.#request("GET", path);
+  }
+
+  /**
+   * The JSON body of the answer to a method request for path, and the
+   * answer's headers. body, when given, is sent as JSON.
+   */
+  async #request(method: "GET" | "POST", path: string, body?: unknown): Promise<Answer> {
+    const sent = `${method} ${path}`;
     let raw: Buffer;
     let headers: Headers;
     try {
       const response = await fetch(this.baseUrl + path, {
-        headers: { Accept: "application/json" },
+        method,
+        headers: { Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         redirect: "manual",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       if (response.status < 200 || response.status > 299) {
         await response.body?.cancel().catch(() => undefined);
         const note = response.status >= 300 && response.status < 400 ? "; redirects are not followed" : "";
-        throw new AtpError(`GET ${path} answered HTTP ${response.status}${note}`, response.status);
+        throw new AtpError(`${sent} answered HTTP ${response.status}${note}`, response.status);
       }
       headers = response.headers;
-      raw = await boundedBody(response, path);
+      raw = await boundedBody(response, sent);
     } catch (error) {
       if (error instanceof AtpError) throw error;
-      throw new AtpError(`GET ${path} failed: ${failure(error)}`);
+      throw new AtpError(`${sent} failed: ${failure(error)}`);
     }
     try {
       return { body: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)), headers };
     } catch {
-      throw new AtpError(`GET ${path} did not answer with JSON`);
+      throw new AtpError(`${sent} did not answer with JSON`);
     }
   }
 }

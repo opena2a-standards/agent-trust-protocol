@@ -8,8 +8,10 @@ agent card path, Verifiable Credential form and DID syntax checks in
 validate_examples.py, check_guides.py, the conformance scripts (run against
 fixture_authority.py; needs bash, curl and jq), the error fixture_authority.py
 stops with when it cannot read an example it serves or listen on its port, the
-registry generation and --check mode of gen_registries.py, and the test-suite
-and package sentences of the .pre-push-review-not-required marker. Run: python3
+revocation page it serves for a cursor (with nextSince, also when the page has
+no entries) and its answer to the Section 7.2 batch body, the registry
+generation and --check mode of gen_registries.py, and the test-suite and
+package sentences of the .pre-push-review-not-required marker. Run: python3
 scripts/test_checks.py
 """
 import ast
@@ -35,6 +37,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+import urllib.error
+import urllib.request
 from urllib.parse import quote, unquote
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -4730,6 +4734,137 @@ class FixtureAuthorityTest(unittest.TestCase):
             authority = fixture_authority.FixtureAuthority()
             self.addCleanup(authority.server_close)
             self.assertEqual([sock.fileno() for sock in opened], [authority.fileno()])
+
+
+class WireFormatTest(unittest.TestCase):
+    """The fixture authority answers a revocation request with the page of
+    its cursor: the Section 8.1 example, whose entry names its agent in
+    agentDid, and nextSince, which a page without entries carries too. It
+    accepts the Section 7.2 batch body, which names its agents under agents,
+    and refuses a body that names them under packages."""
+
+    REVOCATIONS = "/api/v1/trust/revocations"
+    BATCH = "/api/v1/trust/batch"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.authority = fixture_authority.serve()
+        cls.schema = json.loads(
+            (ROOT / "schemas" / "revocation-list-v1.schema.json").read_text(encoding="utf-8")
+        )
+        cls.example = json.loads(
+            validate_examples.extract_block(ROOT / "ATP-SPEC.md", "### 8.1 Trust Proof Revocation")
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.authority.shutdown()
+        cls.authority.server_close()
+
+    def setUp(self):
+        self.authority.overrides = {}
+
+    def request(self, path, body=None):
+        """The status and JSON body of the answer to GET path, or to POST
+        path with body (bytes as written, anything else as JSON)."""
+        data = None
+        if body is not None:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(
+            self.authority.url + path, data=data, headers={"Content-Type": "application/json"}
+        )
+        try:
+            with opener.open(request, timeout=30) as answer:
+                return answer.status, json.loads(answer.read())
+        except urllib.error.HTTPError as refusal:
+            with refusal:
+                return refusal.code, json.loads(refusal.read() or b"null")
+
+    def page(self, since):
+        status, body = self.request(f"{self.REVOCATIONS}?since={quote(since, safe='')}")
+        self.assertEqual(status, 200, body)
+        errors = list(Draft202012Validator(self.schema, format_checker=DATE_TIME).iter_errors(body))
+        self.assertEqual([error.message for error in errors], [], body)
+        return body
+
+    def test_page_carries_its_cursor_and_names_the_agent_in_agentDid(self):
+        self.assertEqual(self.example["nextSince"], "2026-03-22T15:00:00Z")
+        self.assertEqual(
+            [entry["agentDid"] for entry in self.example["revocations"]],
+            ["did:opena2a:mcp_server:compromised-package"],
+        )
+        for since in ("2026-01-01T00:00:00Z", "2026-03-22T15:00:00Z", "2026-03-22T09:00:00.0-06:00"):
+            with self.subTest(since=since):
+                self.assertEqual(self.page(since), self.example)
+        self.assertEqual(self.request(self.REVOCATIONS), (200, self.example))
+
+    def test_page_without_entries_carries_its_cursor(self):
+        for since in ("2026-03-22T15:00:00.5Z", "2026-03-22T15:00:01Z", "2026-03-22T10:00:00-06:00",
+                      "2026-12-23T12:00:00Z"):
+            with self.subTest(since=since):
+                self.assertEqual(self.page(since), {"revocations": [], "nextSince": since})
+
+    def test_since_that_is_not_a_time_is_refused(self):
+        for since in ("", "yesterday", "2026-03-22", "2026-03-22 15:00:00", "2026-02-30T00:00:00Z"):
+            with self.subTest(since=since):
+                status, body = self.request(f"{self.REVOCATIONS}?since={quote(since, safe='')}")
+                self.assertEqual((status, body), (400, {"error": "since is not an RFC 3339 date-time"}))
+
+    def test_batch_accepts_the_agents_body_of_section_7_2(self):
+        spec = (ROOT / "ATP-SPEC.md").read_text(encoding="utf-8")
+        section = spec[spec.index("\n### 7.2 Batch Queries\n"):]
+        request = json.loads(section[section.index("{\n"):section.index("\n```\n\nMaximum 100 agents")])
+        dids = [agent["did"] for agent in request["agents"]]
+        self.assertEqual(dids, [
+            "did:opena2a:mcp_server:server-a", "did:opena2a:agent:agent-b", "did:opena2a:skill:skill-c",
+        ])
+        status, body = self.request(self.BATCH, request)
+        self.assertEqual(status, 200, body)
+        self.assertEqual([result["did"] for result in body["results"]], dids)
+        self.assertEqual(body["total"], 3)
+        proof = self.authority.examples["proof"]
+        for result in body["results"]:
+            self.assertEqual(
+                {name: result[name] for name in ("trustLevel", "trustScore", "verdict")},
+                {name: proof[name] for name in ("trustLevel", "trustScore", "verdict")},
+            )
+        self.assertIn(f"POST {self.BATCH}", self.authority.requests)
+
+    def test_batch_takes_from_1_to_100_agents(self):
+        agents = [{"did": f"did:opena2a:agent:agent-{number}"} for number in range(101)]
+        status, body = self.request(self.BATCH, {"agents": agents[:100]})
+        self.assertEqual((status, body["total"]), (200, 100))
+        self.assertEqual(self.request(self.BATCH, {"agents": agents[:1]})[0], 200)
+
+    def test_batch_refuses_a_body_that_is_not_the_section_7_2_body(self):
+        did = "did:opena2a:mcp_server:server-a"
+        agents = [{"did": f"did:opena2a:agent:agent-{number}"} for number in range(101)]
+        refused = [
+            ("agents under packages", {"packages": [{"did": did}]}),
+            ("package names", {"packages": ["server-a"]}),
+            ("101 agents", {"agents": agents}),
+            ("no agents", {"agents": []}),
+            ("agents as strings", {"agents": [did]}),
+            ("an agent without a did", {"agents": [{"did": did}, {"name": "server-a"}]}),
+            ("an empty did", {"agents": [{"did": ""}]}),
+            ("an array", [{"did": did}]),
+            ("not JSON", b"agents=" + did.encode("ascii")),
+            ("no body", b""),
+        ]
+        for label, request in refused:
+            with self.subTest(label):
+                self.assertEqual(
+                    self.request(self.BATCH, request), (400, {"error": fixture_authority.BATCH_REFUSAL})
+                )
+        self.assertIn("agents is required", fixture_authority.BATCH_REFUSAL)
+
+    def test_override_edits_the_page_and_the_batch_answer(self):
+        self.authority.overrides = {"revocations": pop("nextSince"), "batch": put(total=0)}
+        status, body = self.request(f"{self.REVOCATIONS}?since=2026-12-23T12:00:00Z")
+        self.assertEqual((status, body), (200, {"revocations": []}))
+        status, body = self.request(self.BATCH, {"agents": [{"did": "did:opena2a:agent:agent-b"}]})
+        self.assertEqual((status, body["total"], len(body["results"])), (200, 0, 1))
 
 
 # Written apart from the rfc3339 pattern in checks.jq (a full match, the fields

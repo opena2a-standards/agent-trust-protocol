@@ -5,7 +5,11 @@
  * reject category its expected block pins. The other tests sign proofs, tree
  * heads and trees with keys generated here and check each Section 4.4 step,
  * the RFC 9162 proof algorithms and the client's requests against a local
- * server on 127.0.0.1.
+ * server on 127.0.0.1. The Section 8.1 response of ATP-SPEC.md, with its
+ * cursor and agentDid, is applied to a proof by the verifier and requested
+ * from the local server, as are a page without entries and the Section 7.2
+ * batch body; those tests are apart from the ones of the client's copy of the
+ * discovery document.
  *
  * Run from clients/typescript, after npm ci: npm test (it builds src/ and
  * test/ into dist/ first).
@@ -23,6 +27,7 @@ import * as atp from "../src/index.js";
 
 // The compiled tests run from dist/test/, three directories below clients/.
 const FIXTURES = new URL("../../../fixtures/", import.meta.url);
+const SPEC = new URL("../../../../ATP-SPEC.md", import.meta.url);
 const AUTHORITY = "did:opena2a:authority:authority.example";
 const AGENT = "did:opena2a:agent:example-agent";
 const CLOCK = "2026-05-24T00:00:00Z";
@@ -44,6 +49,22 @@ interface Fixture {
 
 function fixture(name: string): Fixture {
   return JSON.parse(readFileSync(new URL(`${name}.json`, FIXTURES), "utf8")) as Fixture;
+}
+
+/** The first block of ATP-SPEC.md after heading that starts with open, up to the next line of three backticks. */
+function specBlock(heading: string, open: string): Members {
+  const text = readFileSync(SPEC, "utf8");
+  const section = text.slice(text.indexOf(`\n${heading}\n`));
+  const start = section.indexOf(open) + open.length;
+  return JSON.parse(section.slice(start, section.indexOf("\n```", start))) as Members;
+}
+
+/**
+ * The Section 8.1 revocation response of ATP-SPEC.md, as an authority sends
+ * it: revocations[], each entry with agentDid, and nextSince.
+ */
+function specRevocationResponse(): { revocations: Members[]; nextSince: string } {
+  return specBlock("### 8.1 Trust Proof Revocation", "```json\n") as { revocations: Members[]; nextSince: string };
 }
 
 function fixtureNames(): string[] {
@@ -618,6 +639,97 @@ describe("verifyRevocationList", () => {
   });
 });
 
+describe("wire revocations in verifyTrustProof", () => {
+  const signer = new Signer();
+  const keys = [signer.key()];
+  const response = specRevocationResponse();
+  const entry = response.revocations[0] as Members;
+  const revoked = entry["agentDid"] as string;
+  const verify = (proof: Members, revocations: unknown): atp.VerifyResult =>
+    atp.verifyTrustProof(proof, keys, AUTHORITY, { now: CLOCK, revocations });
+
+  it("rejects the proof of the agentDid the Section 8.1 response revokes", () => {
+    assert.equal(response.nextSince, "2026-03-22T15:00:00Z");
+    assert.equal(revoked, "did:opena2a:mcp_server:compromised-package");
+    const proof = signedProof([signer], { did: revoked, trustLevel: 2 });
+    assert.deepEqual(atp.verifyTrustProof(proof, keys, AUTHORITY, { now: CLOCK }), ACCEPTED);
+    assert.deepEqual(verify(proof, response), {
+      valid: false,
+      category: "REVOKED",
+      reason:
+        "did:opena2a:mcp_server:compromised-package was revoked at 2026-03-22T15:00:00Z " +
+        "(Section 8.1), reason security_incident",
+    });
+    assert.ok(atp.CATEGORIES.includes("REVOKED"));
+    assert.deepEqual(atp.findRevocation(response, revoked), entry);
+  });
+
+  it("keeps the proof of another agent valid", () => {
+    const proof = signedProof([signer], { trustLevel: 2 });
+    assert.deepEqual(verify(proof, response), ACCEPTED);
+    assert.equal(atp.findRevocation(response, AGENT), null);
+    // A member named agentId revokes nothing: the wire member is agentDid.
+    const other = { ...entry, agentDid: "did:opena2a:agent:another-agent", agentId: AGENT };
+    assert.deepEqual(verify(proof, { ...response, revocations: [other] }), ACCEPTED);
+  });
+
+  it("applies an entry without an index and whatever its reason holds", () => {
+    const proof = signedProof([signer], { did: revoked, trustLevel: 2 });
+    const { transparencyLogIndex: _index, ...bare } = entry;
+    const cases: [unknown, string][] = [
+      ["manual", "manual"],
+      ["x-operator_flag", "unspecified"],
+      ["Supply chain compromise detected", "unspecified"],
+      [7, "unspecified"],
+    ];
+    for (const [reason, shown] of cases) {
+      const result = verify(proof, { ...response, revocations: [{ ...bare, reason }] });
+      assertRejected(result, "REVOKED", `reason ${shown}`);
+    }
+  });
+
+  it("takes the percent-encoded and unescaped forms of one DID as one agent", () => {
+    const proof = signedProof([signer], { did: "did:opena2a:mcp_server:@scope/name", trustLevel: 2 });
+    const encoded = { ...entry, agentDid: "did:opena2a:mcp_server:%40scope%2Fname" };
+    assertRejected(verify(proof, { ...response, revocations: [encoded] }), "REVOKED");
+    const other = { ...entry, agentDid: "did:opena2a:mcp_server:%40scope%2Fnames" };
+    assert.deepEqual(verify(proof, { ...response, revocations: [other] }), ACCEPTED);
+  });
+
+  it("reads a page without entries, which revokes nothing and carries its cursor", () => {
+    const proof = signedProof([signer], { did: revoked, trustLevel: 2 });
+    const empty = { revocations: [], nextSince: "2026-05-23T00:00:00Z" };
+    assert.deepEqual(atp.verifyRevocationList(empty), ACCEPTED);
+    assert.deepEqual(verify(proof, empty), ACCEPTED);
+    assert.equal(atp.findRevocation(empty, revoked), null);
+  });
+
+  it("keeps no agent trusted on a response it cannot read", () => {
+    const proof = signedProof([signer], { trustLevel: 2 });
+    const cases: [unknown, string][] = [
+      [{ revocations: [] }, "revocation response: nextSince is not an RFC 3339 date-time"],
+      [{ nextSince: "2026-03-22T15:00:00Z" }, "revocation response: revocations is missing or not an array"],
+      [[], "revocation response: the revocation response is not a JSON object"],
+      [null, "revocation response: the revocation response is not a JSON object"],
+      [
+        { ...response, revocations: [{ ...entry, revokedAt: "2026-03-22 15:00:00" }] },
+        "revocation response: revocations[0].revokedAt is not an RFC 3339 date-time",
+      ],
+    ];
+    for (const [body, reason] of cases) {
+      assert.deepEqual(verify(proof, body), { valid: false, category: "PARSE_ERROR", reason });
+      assert.throws(() => atp.findRevocation(body, AGENT), TypeError);
+    }
+  });
+
+  it("applies the Section 4.4 steps before revocation", () => {
+    const expired = signedProof([signer], { did: revoked, trustLevel: 2, expiresAt: "2026-05-23T18:00:00Z" });
+    assertRejected(verify(expired, response), "EXPIRED");
+    const forged = signedProof([new Signer()], { did: revoked, trustLevel: 2 });
+    assertRejected(verify(forged, response), "SIGNATURE_INVALID");
+  });
+});
+
 describe("verifyDiscovery", () => {
   const document = (): Members => fixture("discovery-valid")["discoveryResponse"] as Members;
   const firstKey = (): Members => (document()["publicKeys"] as Members[])[0] as Members;
@@ -801,16 +913,30 @@ interface Route {
 /** An HTTP server on 127.0.0.1 that answers each path from its routes and records the requests. */
 class Authority {
   readonly requests: string[] = [];
+  /** The Content-Type and body of each POST request received. */
+  readonly bodies: { type: string | undefined; text: string }[] = [];
   routes = new Map<string, Route>();
-  readonly #server: Server = createServer((request, response) => this.#answer(request, response));
+  /** When set, answers a POST request from its JSON body instead of from routes. */
+  post: ((body: Members) => Route) | undefined;
+  readonly #server: Server = createServer((request, response) => {
+    if (request.method !== "POST") return this.#answer(request, response);
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      this.bodies.push({ type: request.headers["content-type"], text });
+      this.#answer(request, response, this.post?.(JSON.parse(text) as Members));
+    });
+  });
 
-  #answer(request: IncomingMessage, response: ServerResponse): void {
+  #answer(request: IncomingMessage, response: ServerResponse, answer?: Route): void {
     const path = request.url ?? "";
     this.requests.push(path);
-    const route = this.routes.get(new URL(path, "http://127.0.0.1").pathname) ?? {
-      status: 404,
-      body: { error: "not found" },
-    };
+    const route = answer ??
+      this.routes.get(new URL(path, "http://127.0.0.1").pathname) ?? {
+        status: 404,
+        body: { error: "not found" },
+      };
     const body = route.body;
     const payload =
       body === undefined ? Buffer.alloc(0) : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
@@ -1264,5 +1390,114 @@ describe("AtpClient", () => {
     assert.equal(new atp.AtpClient("https://authority.example").refreshAfterMs, 300_000);
     const longest = new atp.AtpClient("https://authority.example", { refreshAfterMs: atp.MAX_DISCOVERY_AGE_MS });
     assert.equal(longest.refreshAfterMs, 3_600_000);
+  });
+});
+
+describe("revocation and batch requests", () => {
+  const REVOCATIONS = "/api/v1/trust/revocations";
+  const BATCH = "/api/v1/trust/batch";
+  const response = specRevocationResponse();
+  let authority: Authority;
+  let client: atp.AtpClient;
+
+  beforeEach(async () => {
+    authority = new Authority();
+    client = new atp.AtpClient(await authority.start(), { timeoutMs: 5000 });
+  });
+
+  afterEach(() => authority.stop());
+
+  it("reads a page with its cursor, and verify rejects the proof of its agentDid", async () => {
+    const signer = new Signer();
+    const discovery = {
+      authorityDid: AUTHORITY,
+      version: "1.0",
+      endpoints: { trustProof: "/api/v1/trust/proof" },
+      publicKeys: [signer.key({ status: "active", validFrom: "2026-01-01T00:00:00Z" })],
+    };
+    authority.routes = new Map<string, Route>([
+      ["/.well-known/atp", { status: 200, body: discovery }],
+      [REVOCATIONS, { status: 200, body: response }],
+    ]);
+    const page = await client.getRevocations("2026-01-01T00:00:00Z");
+    assert.deepEqual(page, response);
+    assert.deepEqual(authority.requests, [`${REVOCATIONS}?since=2026-01-01T00:00:00Z`]);
+    const revoked = signedProof([signer], { did: response.revocations[0]?.["agentDid"], trustLevel: 2 });
+    assert.deepEqual(await client.verify(revoked, { now: CLOCK }), ACCEPTED, "not checked without a page");
+    assertRejected(await client.verify(revoked, { now: CLOCK, revocations: page }), "REVOKED");
+    const other = signedProof([signer], { trustLevel: 2 });
+    assert.deepEqual(await client.verify(other, { now: CLOCK, revocations: page }), ACCEPTED);
+    // The next request starts from the cursor of this page.
+    authority.routes.set(REVOCATIONS, { status: 200, body: { revocations: [], nextSince: page["nextSince"] } });
+    const following = await client.getRevocations(page["nextSince"] as string);
+    assert.deepEqual(following, { revocations: [], nextSince: "2026-03-22T15:00:00Z" });
+    assert.equal(authority.requests.at(-1), `${REVOCATIONS}?since=2026-03-22T15:00:00Z`);
+  });
+
+  it("rejects for a page without its cursor, also when the page has no entries", async () => {
+    for (const body of [{ revocations: [] }, { revocations: response.revocations }]) {
+      authority.routes = new Map<string, Route>([[REVOCATIONS, { status: 200, body }]]);
+      await assert.rejects(client.getRevocations("2026-01-01T00:00:00Z"), {
+        name: "AtpError",
+        message: /did not answer with a Section 8\.1 revocation response: nextSince is not/,
+      });
+    }
+  });
+
+  it("takes since as an RFC 3339 string or a Date", async () => {
+    authority.routes = new Map<string, Route>([[REVOCATIONS, { status: 200, body: response }]]);
+    await client.getRevocations(new Date("2026-03-22T09:00:00.250-06:00"));
+    await client.getRevocations("2026-03-22T09:00:00.25-06:00");
+    const sent = authority.requests.map((path) => new URL(path, "http://127.0.0.1").searchParams.get("since"));
+    assert.deepEqual(sent, ["2026-03-22T15:00:00Z", "2026-03-22T09:00:00.25-06:00"]);
+    const refused: unknown[] = ["2026-03-22", "2026-03-22 15:00:00", "", new Date(Number.NaN), null, 1774191600];
+    for (const since of refused) {
+      await assert.rejects(client.getRevocations(since as string), TypeError);
+    }
+    assert.equal(authority.requests.length, 2, "a since the client refuses sends no request");
+  });
+
+  it("names the agents of a batch request as Section 7.2 does", async () => {
+    const answer = { results: [{ did: AGENT, trustLevel: 2, verdict: "listed" }], total: 1 };
+    authority.routes = new Map<string, Route>([[BATCH, { status: 200, body: answer }]]);
+    const dids = ["did:opena2a:mcp_server:server-a", "did:opena2a:agent:agent-b", "did:opena2a:skill:skill-c"];
+    assert.deepEqual(await client.getTrustBatch(dids), answer);
+    assert.deepEqual(authority.requests, [BATCH]);
+    assert.equal(authority.bodies[0]?.type, "application/json");
+    const sent: unknown = JSON.parse(authority.bodies[0]?.text ?? "");
+    assert.deepEqual(sent, { agents: dids.map((did) => ({ did })) });
+    assert.deepEqual(sent, specBlock("### 7.2 Batch Queries", "application/json\n\n"), "the Section 7.2 example");
+  });
+
+  it("rejects with the status of a batch endpoint that refuses the agents body", async () => {
+    // An endpoint that reads its agents under packages, not under the agents member of Section 7.2.
+    authority.post = (body) =>
+      Object.hasOwn(body, "packages")
+        ? { status: 200, body: { results: [] } }
+        : { status: 400, body: { error: "packages array is required" } };
+    await assert.rejects(client.getTrustBatch([AGENT]), {
+      name: "AtpError",
+      message: "POST /api/v1/trust/batch answered HTTP 400",
+      status: 400,
+    });
+  });
+
+  it("names from 1 to 100 agents in a batch request", async () => {
+    authority.routes = new Map<string, Route>([[BATCH, { status: 200, body: { results: [], total: 0 } }]]);
+    const hundred = Array.from({ length: atp.MAX_BATCH_AGENTS }, (_, number) => `did:opena2a:agent:agent-${number}`);
+    await client.getTrustBatch(hundred);
+    assert.equal((JSON.parse(authority.bodies[0]?.text ?? "") as { agents: unknown[] }).agents.length, 100);
+    const refused: unknown[][] = [
+      [],
+      [...hundred, AGENT],
+      [AGENT, ""],
+      [AGENT, null],
+      ["did:opena2a:mcp_server:%40scope%2Fname"],
+      ["did:opena2a:agent:\ud800"],
+    ];
+    for (const dids of refused) {
+      await assert.rejects(client.getTrustBatch(dids as string[]), TypeError);
+    }
+    assert.equal(authority.requests.length, 1, "a batch the client refuses sends no request");
   });
 });

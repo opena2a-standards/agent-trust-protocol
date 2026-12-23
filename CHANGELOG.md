@@ -421,6 +421,36 @@ Versions follow the OpenA2A spec-family ladder `MAJOR.MINOR.PATCH-{draft|rcN|fin
 
 ### Fixed
 
+- Nothing in this repository read a Section 8.1 revocation response the way a relying party
+  does, or sent the Section 7.2 batch body. The Python and TypeScript clients checked the
+  members of a revocation response (`verify_revocation_list`) and applied no entry to a proof,
+  requested neither the revocation list nor a batch, and `scripts/fixture_authority.py` served
+  the Section 8.1 example whatever `since` it was asked with, so no test covered a page without
+  entries, and answered a batch request with 404. Now `get_revocations(since)`
+  (`getRevocations`) requests a page and returns it as the authority sent it, with `agentDid`
+  in each entry and `nextSince`, and raises `AtpError` for a response without `nextSince`, also
+  when its `revocations` is empty. `verify_trust_proof` and `AtpClient.verify` take that
+  response as `revocations` and reject a proof whose `did` an entry's `agentDid` names with
+  the new category `REVOKED`, with or without a `transparencyLogIndex` and whatever the
+  `reason` holds (a value outside Section 8.1.1 is reported as `unspecified`), and with
+  `PARSE_ERROR` when the response cannot be read; `find_revocation` (`findRevocation`) returns
+  the entry. The percent-encoded and unescaped forms of one DID are one agent; the
+  normalization of did:opena2a Section 3.3 is not applied. `get_trust_batch(dids)`
+  (`getTrustBatch`) posts `{"agents": [{"did": ...}]}` for 1 to 100 DIDs and returns the
+  authority's answer. The fixture authority serves the page of a cursor, the entries revoked
+  at or after `since` with `nextSince`, which a page without entries carries too (the `since`
+  it was asked with), answers a `since` that is not an RFC 3339 date-time with HTTP 400, and
+  answers the Section 7.2 body with the trust fields of the Section 4.2 example for each DID
+  and any other body, one that names its agents under `packages` among them, with HTTP 400.
+  `scripts/test_checks.py` covers the page with and without entries, checked against
+  `schemas/revocation-list-v1.schema.json`, and the batch body of the Section 7.2 example;
+  the client tests apply the Section 8.1 example to a proof and request it from a local
+  server, apart from the tests of the client's copy of the discovery document. Not done here:
+  the reference authority at `api.oa2a.org`, whose source is not in this repository, still
+  answers a revocation request without entries with no `nextSince` and the Section 7.2 body
+  with HTTP 400 (`docs/reference-implementation.md`, `examples/mcp-integration.md`); the two
+  revocation fixtures of atp-conformance still carry a free-text `reason` that the schema
+  refuses; and the clients keep no revocations between calls.
 - `scripts/validate_examples.py`: the identifier comparison check, which fails a sentence that
   applies a revocation to the proof's `did` without citing Section 3.1, read a number after the
   name of a document only as digit groups after white space. With "DID Core v1.0", "did:opena2a
