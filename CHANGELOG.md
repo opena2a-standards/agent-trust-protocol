@@ -427,6 +427,30 @@ Versions follow the OpenA2A spec-family ladder `MAJOR.MINOR.PATCH-{draft|rcN|fin
 
 ### Fixed
 
+- `clients/python` and `clients/typescript`: `AtpClient.verify` verifies a proof the reference
+  authority serves from the discovery document it serves. That authority publishes its keys
+  as `publicKey` and `pqcPublicKey` in base64, in one `publicKeys` entry with `status`
+  `signing` and `createdAt`; its signature entries name their key by `keyVersion`, with the
+  label `ed25519` and no `keyId`; and the `issuerDid` of its proofs is the document's
+  `registryDid`, not its `authorityDid`. Both clients refused the document at
+  `publicKeys[0].publicKeyHex`, before any signature was checked, while the authority's own
+  verify endpoint answered `valid: true` for the proof. `verify` now rewrites the document
+  and the proof in the Section 7.1 and 4.2 forms (one entry per key with `publicKeyHex`,
+  `active` and `validFrom`; a `keyId` taken from the `publicKeys` entry of that `version`;
+  `Ed25519`), trusts `registryDid` beside `authorityDid`, and then makes the same Section 4.4
+  checks. `normalize_discovery` and `normalize_trust_proof` (`normalizeDiscovery`,
+  `normalizeTrustProof`) make the rewriting alone; `verify_discovery` and
+  `verify_trust_proof` accept the Section 7.1 and 4.2 forms only, as before.
+  `clients/served-form/reference-authority.json` holds a document and a proof answer in the
+  served form under keys generated for it. The tests of each client verify it through the
+  local server and reject a changed score, either signature changed, the ML-DSA-65 signature
+  alone, a `keyVersion` the document does not hold, another issuer, a revoked or replaced key,
+  a key that is not base64 and two entries of one version; `scripts/test_checks.py` verifies
+  it with both clients and checks the rewritten entries against
+  `schemas/discovery-v1.schema.json` and `schemas/trust-proof-v1.schema.json`. The schemas and
+  the specification are unchanged: the served form still fails them and the conformance
+  scripts, and an authority that serves the Section 7.1 and 4.2 forms needs none of this.
+  `clients/README.md` describes the reading.
 - The README Quick Start piped whatever the proof request answered into `jq '.proof'`, so with
   an HTTP error status (410 for an agent the authority has deactivated) it wrote `null` to
   `proof.json` and sent that to the verify endpoint. It now requests with `curl -fsS`, which

@@ -17,7 +17,10 @@
  * client in clients/python, named in camelCase, without two of that client's
  * checks: verifyTrustProof takes no second authorities, so it never applies
  * Section 4.4 step 7, and verifyDiscovery accepts any non-empty string as an
- * endpoints value, not only a Section 7.1 path.
+ * endpoints value, not only a Section 7.1 path. AtpClient.verify also reads a
+ * discovery document and a proof in the form the reference authority serves,
+ * which normalizeDiscovery and normalizeTrustProof rewrite in the Section 7.1
+ * and 4.2 forms.
  */
 
 import { createHash, createPublicKey, verify as verifySignature, type KeyObject } from "node:crypto";
@@ -708,6 +711,130 @@ function checkDiscovery(discovery: unknown, trusted: ReadonlySet<string> | null)
   }
 }
 
+// The form the reference authority serves
+
+const SERVED_ALGORITHMS: { readonly [label: string]: string } = { ed25519: "Ed25519" };
+const SERVED_STATUSES: { readonly [status: string]: string } = { signing: "active" };
+
+/** The label the Section 4.2 and 7.1 forms write for a served label, or the value as it is. */
+function relabelled(labels: { readonly [label: string]: string }, value: unknown): unknown {
+  return typeof value === "string" && Object.hasOwn(labels, value) ? labels[value] : value;
+}
+
+/** The lowercase hex of the bytes a base64 string holds, or null. */
+function hexOfBase64(value: unknown): string | null {
+  return typeof value === "string" && BASE64.test(value) ? Buffer.from(value, "base64").toString("hex") : null;
+}
+
+/**
+ * Whether a publicKeys entry is in the form the reference authority serves:
+ * key material in publicKey, and no publicKeyHex.
+ */
+function servedKey(entry: unknown): entry is JsonObject {
+  return isObject(entry) && Object.hasOwn(entry, "publicKey") && !Object.hasOwn(entry, "publicKeyHex");
+}
+
+/**
+ * The discovery document with each publicKeys entry that is in the form the
+ * reference authority serves rewritten in the Section 7.1 form; any other
+ * document is returned as it is.
+ *
+ * The served entry holds an Ed25519 key in base64 as publicKey, under keyId,
+ * and may hold an ML-DSA-65 key in base64 as pqcPublicKey, under pqcKeyId,
+ * with one status and one createdAt for both. It becomes one Section 7.1
+ * entry per key: publicKeyHex is the key in lowercase hex, status "signing"
+ * is "active", and validFrom is createdAt. Nothing is added that the entry
+ * does not hold, so verifyDiscovery still refuses an entry without a keyId or
+ * with a key of the wrong size.
+ */
+export function normalizeDiscovery(discovery: unknown): unknown {
+  const keys = isObject(discovery) ? member(discovery, "publicKeys") : undefined;
+  if (!isObject(discovery) || !Array.isArray(keys) || !keys.some(servedKey)) return discovery;
+  const rewritten: unknown[] = [];
+  for (const entry of keys as unknown[]) {
+    if (!servedKey(entry)) {
+      rewritten.push(entry);
+      continue;
+    }
+    const common = {
+      status: relabelled(SERVED_STATUSES, member(entry, "status")),
+      validFrom: Object.hasOwn(entry, "validFrom") ? member(entry, "validFrom") : member(entry, "createdAt"),
+    };
+    rewritten.push({
+      keyId: member(entry, "keyId"),
+      algorithm: relabelled(SERVED_ALGORITHMS, member(entry, "algorithm")),
+      publicKeyHex: hexOfBase64(member(entry, "publicKey")),
+      ...common,
+    });
+    if (Object.hasOwn(entry, "pqcPublicKey")) {
+      rewritten.push({
+        keyId: member(entry, "pqcKeyId"),
+        algorithm: "ML-DSA-65",
+        publicKeyHex: hexOfBase64(member(entry, "pqcPublicKey")),
+        ...common,
+      });
+    }
+  }
+  return { ...discovery, publicKeys: rewritten };
+}
+
+/**
+ * The keyId the served discovery document gives the key of that version and
+ * algorithm: keyId for Ed25519 and pqcKeyId for ML-DSA-65 of the one
+ * publicKeys entry whose version it is, or null.
+ */
+function servedKeyId(discovery: unknown, version: number, algorithm: unknown): string | null {
+  const keys = isObject(discovery) ? member(discovery, "publicKeys") : undefined;
+  const name = algorithm === "Ed25519" ? "keyId" : algorithm === "ML-DSA-65" ? "pqcKeyId" : null;
+  if (!Array.isArray(keys) || name === null) return null;
+  const found = (keys as unknown[]).filter((entry) => servedKey(entry) && member(entry, "version") === version);
+  const keyId = found.length === 1 ? member(found[0] as JsonObject, name) : undefined;
+  return typeof keyId === "string" ? keyId : null;
+}
+
+/**
+ * The trust proof with each signatures entry that is in the form the
+ * reference authority serves rewritten in the Section 4.2 form; any other
+ * proof is returned as it is.
+ *
+ * The served entry names its key by keyVersion, a number, and has no keyId.
+ * Its keyId becomes the one that discovery, the document as the authority
+ * served it, gives the key of that version: keyId of the publicKeys entry
+ * whose version it is for an Ed25519 signature, and pqcKeyId of that entry
+ * for an ML-DSA-65 one. The algorithm label "ed25519" becomes "Ed25519". An
+ * entry whose keyVersion names no key, or more than one, is left as it is, so
+ * verifyTrustProof rejects the proof for an entry without a keyId.
+ */
+export function normalizeTrustProof(proof: unknown, discovery: unknown): unknown {
+  const signatures = isObject(proof) ? member(proof, "signatures") : undefined;
+  if (!isObject(proof) || !Array.isArray(signatures)) return proof;
+  let changed = false;
+  const rewritten = (signatures as unknown[]).map((entry) => {
+    if (!isObject(entry) || Object.hasOwn(entry, "keyId")) return entry;
+    const version = member(entry, "keyVersion");
+    if (typeof version !== "number") return entry;
+    const algorithm = relabelled(SERVED_ALGORITHMS, member(entry, "algorithm"));
+    const keyId = servedKeyId(discovery, version, algorithm);
+    if (keyId === null) return entry;
+    const { keyVersion: _, ...rest } = entry;
+    changed = true;
+    return { ...rest, keyId, algorithm };
+  });
+  return changed ? { ...proof, signatures: rewritten } : proof;
+}
+
+/**
+ * The DIDs a discovery document names its authority by: authorityDid, and the
+ * registryDid of the form the reference authority serves, the DID that
+ * authority issues its proofs as.
+ */
+function issuers(discovery: JsonObject): string[] {
+  const registry = member(discovery, "registryDid");
+  const named = [member(discovery, "authorityDid") as string];
+  if (typeof registry === "string" && registry.startsWith("did:")) named.push(registry);
+  return named;
+}
+
 // Transparency log (Sections 5.4 to 5.6, RFC 9162 Section 2.1)
 
 const NODE_PREFIX = Buffer.from([0x01]);
@@ -1283,17 +1410,24 @@ export class AtpClient {
    * getRevocations returns, a proof whose did an entry revokes is rejected
    * with REVOKED, as verifyTrustProof describes.
    *
+   * A discovery document and a proof in the form the reference authority
+   * serves are first rewritten in the Section 7.1 and 4.2 forms, as
+   * normalizeDiscovery and normalizeTrustProof describe, and the document's
+   * registryDid, when it carries one, is a trusted issuer beside its
+   * authorityDid. Every check after that is the same.
+   *
    * When getDiscovery rejects with AtpError, so does verify, instead of
    * returning a result: the proof is then unverified, which is not a Section
    * 4.4 rejection of it.
    */
   async verify(proof: unknown, options: VerifyOptions = {}): Promise<VerifyResult> {
-    const discovery = await this.getDiscovery();
+    const served = await this.getDiscovery();
+    const discovery = normalizeDiscovery(served) as JsonObject;
     const checked = verifyDiscovery(discovery);
     if (!checked.valid) return result(false, checked.category, `discovery document: ${checked.reason}`);
     // verifyDiscovery has checked that publicKeys is an array and authorityDid a string.
     const keys = member(discovery, "publicKeys") as unknown[];
-    return verifyTrustProof(proof, keys, member(discovery, "authorityDid") as string, options);
+    return verifyTrustProof(normalizeTrustProof(proof, served), keys, issuers(discovery), options);
   }
 
   /** The JSON body of the answer to GET path, and the answer's headers. */

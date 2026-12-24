@@ -6909,5 +6909,89 @@ class ModuleDocstringTest(unittest.TestCase):
         )
 
 
+class ServedFormTest(unittest.TestCase):
+    """clients/served-form/reference-authority.json holds a discovery document
+    and a trust proof answer in the form the reference authority serves. Both
+    clients verify that proof from that document, and what they rewrite the
+    key entries and the signature entries to is what the schemas declare."""
+
+    SERVED = ROOT / "clients" / "served-form" / "reference-authority.json"
+    # Reads the fixture with the TypeScript client, whose source Node.js runs
+    # with its types stripped, and prints what the client makes of it.
+    WITH_NODE = """
+        import { readFileSync } from "node:fs";
+        import { pathToFileURL } from "node:url";
+        const [client, path] = process.argv.slice(-2);
+        const atp = await import(pathToFileURL(client).href);
+        const served = JSON.parse(readFileSync(path, "utf8"));
+        const proof = served.response.proof;
+        const verifier = new atp.AtpClient("https://authority.example", { discovery: served.discovery });
+        console.log(JSON.stringify({
+          result: await verifier.verify(proof, { now: served.now }),
+          changed: await verifier.verify({ ...proof, trustScore: 0.9 }, { now: served.now }),
+          discovery: atp.normalizeDiscovery(served.discovery),
+          proof: atp.normalizeTrustProof(proof, served.discovery),
+        }));
+    """
+
+    def setUp(self):
+        self.served = json.loads(self.SERVED.read_text(encoding="utf-8"))
+
+    def schema_errors(self, name, member, value):
+        """What the schema of that member of schemas/<name> refuses in value."""
+        schema = json.loads((ROOT / "schemas" / name).read_text(encoding="utf-8"))
+        part = {"$schema": schema["$schema"], "$defs": schema.get("$defs", {}), **schema["properties"][member]}
+        validator = Draft202012Validator(part, format_checker=FormatChecker())
+        return [error.message for error in validator.iter_errors(value)]
+
+    def test_the_fixture_is_not_in_the_form_the_schemas_declare(self):
+        keys = self.served["discovery"]["publicKeys"]
+        signatures = self.served["response"]["proof"]["signatures"]
+        self.assertTrue(self.schema_errors("discovery-v1.schema.json", "publicKeys", keys))
+        self.assertTrue(self.schema_errors("trust-proof-v1.schema.json", "signatures", signatures))
+        self.assertNotEqual(self.served["response"]["proof"]["issuerDid"], self.served["discovery"]["authorityDid"])
+
+    def test_typescript_client_verifies_the_served_proof_from_the_served_document(self):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        strips = subprocess.run(
+            [node, "-e", "process.exit(process.features.typescript ? 0 : 1)"], capture_output=True, timeout=60
+        )
+        if strips.returncode != 0:
+            self.skipTest("this node does not run a TypeScript file")
+        run = subprocess.run(
+            [node, "--input-type=module", "-e", self.WITH_NODE,
+             str(ROOT / "clients" / "typescript" / "src" / "index.ts"), str(self.SERVED)],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)
+        self.assertEqual(out["result"], {"valid": True, "category": None, "reason": ""})
+        self.assertEqual((out["changed"]["valid"], out["changed"]["category"]), (False, "SIGNATURE_INVALID"))
+        self.assertEqual(self.schema_errors("discovery-v1.schema.json", "publicKeys", out["discovery"]["publicKeys"]), [])
+        self.assertEqual(self.schema_errors("trust-proof-v1.schema.json", "signatures", out["proof"]["signatures"]), [])
+
+    def test_python_client_verifies_the_served_proof_from_the_served_document(self):
+        try:
+            import cryptography  # noqa: F401
+        except ImportError:
+            self.skipTest("cryptography is not installed; clients/python/tests runs the same check")
+        sys.path.insert(0, str(ROOT / "clients" / "python"))
+        self.addCleanup(sys.path.remove, str(ROOT / "clients" / "python"))
+        import atp_client
+
+        discovery, proof = self.served["discovery"], self.served["response"]["proof"]
+        verifier = atp_client.AtpClient("https://authority.example", discovery=discovery)
+        result = verifier.verify(proof, now=self.served["now"])
+        self.assertEqual((result.valid, result.category, result.reason), (True, None, ""))
+        changed = verifier.verify({**proof, "trustScore": 0.9}, now=self.served["now"])
+        self.assertEqual((changed.valid, changed.category), (False, "SIGNATURE_INVALID"))
+        keys = atp_client.normalize_discovery(discovery)["publicKeys"]
+        signatures = atp_client.normalize_trust_proof(proof, discovery)["signatures"]
+        self.assertEqual(self.schema_errors("discovery-v1.schema.json", "publicKeys", keys), [])
+        self.assertEqual(self.schema_errors("trust-proof-v1.schema.json", "signatures", signatures), [])
+
+
 if __name__ == "__main__":
     unittest.main()

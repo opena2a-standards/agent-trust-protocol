@@ -14,7 +14,9 @@ that failed. verify_trust_proof, given a revocation response, also rejects a
 proof whose agent an entry of the response revokes, by the entry's agentDid.
 The client does not count an issuer key set (Section 7.1.1), so
 verify_discovery, and AtpClient.verify with it, refuse a discovery document
-that declares one.
+that declares one. AtpClient.verify also reads a discovery document and a
+proof in the form the reference authority serves, which normalize_discovery
+and normalize_trust_proof rewrite in the Section 7.1 and 4.2 forms.
 """
 
 from __future__ import annotations
@@ -58,6 +60,8 @@ __all__ = [
     "VerifyResult",
     "canonical_string",
     "find_revocation",
+    "normalize_discovery",
+    "normalize_trust_proof",
     "verify_consistency_proof",
     "verify_discovery",
     "verify_inclusion_proof",
@@ -661,6 +665,134 @@ def _check_discovery(discovery: Any, trusted: set[str] | None) -> None:
         )
 
 
+# The form the reference authority serves
+
+
+_SERVED_ALGORITHMS = {"ed25519": "Ed25519"}
+_SERVED_STATUSES = {"signing": "active"}
+
+
+def _hex_of_base64(value: Any) -> str | None:
+    """The lowercase hex of the bytes a base64 string holds, or None."""
+    if not isinstance(value, str) or _BASE64.fullmatch(value) is None:
+        return None
+    return base64.b64decode(value).hex()
+
+
+def _served_key(entry: Any) -> bool:
+    """Whether a publicKeys entry is in the form the reference authority
+    serves: key material in publicKey, and no publicKeyHex."""
+    return isinstance(entry, dict) and "publicKey" in entry and "publicKeyHex" not in entry
+
+
+def normalize_discovery(discovery: Any) -> Any:
+    """The discovery document with each publicKeys entry that is in the form
+    the reference authority serves rewritten in the Section 7.1 form; any other
+    document is returned as it is.
+
+    The served entry holds an Ed25519 key in base64 as publicKey, under keyId,
+    and may hold an ML-DSA-65 key in base64 as pqcPublicKey, under pqcKeyId,
+    with one status and one createdAt for both. It becomes one Section 7.1
+    entry per key: publicKeyHex is the key in lowercase hex, status "signing"
+    is "active", and validFrom is createdAt. Nothing is added that the entry
+    does not hold, so verify_discovery still refuses an entry without a keyId
+    or with a key of the wrong size."""
+    keys = discovery.get("publicKeys") if isinstance(discovery, dict) else None
+    if not isinstance(keys, list) or not any(_served_key(entry) for entry in keys):
+        return discovery
+    rewritten = []
+    for entry in keys:
+        if not _served_key(entry):
+            rewritten.append(entry)
+            continue
+        status = entry.get("status")
+        common = {
+            "status": _SERVED_STATUSES.get(status, status) if isinstance(status, str) else status,
+            "validFrom": entry.get("validFrom", entry.get("createdAt")),
+        }
+        algorithm = entry.get("algorithm")
+        if isinstance(algorithm, str):
+            algorithm = _SERVED_ALGORITHMS.get(algorithm, algorithm)
+        rewritten.append(
+            {
+                "keyId": entry.get("keyId"),
+                "algorithm": algorithm,
+                "publicKeyHex": _hex_of_base64(entry["publicKey"]),
+                **common,
+            }
+        )
+        if "pqcPublicKey" in entry:
+            rewritten.append(
+                {
+                    "keyId": entry.get("pqcKeyId"),
+                    "algorithm": "ML-DSA-65",
+                    "publicKeyHex": _hex_of_base64(entry["pqcPublicKey"]),
+                    **common,
+                }
+            )
+    return {**discovery, "publicKeys": rewritten}
+
+
+def _served_key_id(discovery: Any, version: float, algorithm: str) -> str | None:
+    """The keyId the served discovery document gives the key of that version
+    and algorithm: keyId for Ed25519 and pqcKeyId for ML-DSA-65 of the one
+    publicKeys entry whose version it is, or None."""
+    keys = discovery.get("publicKeys") if isinstance(discovery, dict) else None
+    member = {"Ed25519": "keyId", "ML-DSA-65": "pqcKeyId"}.get(algorithm)
+    if not isinstance(keys, list) or member is None:
+        return None
+    found = [
+        entry
+        for entry in keys
+        if _served_key(entry) and type(entry.get("version")) in (int, float) and entry["version"] == version
+    ]
+    key_id = found[0].get(member) if len(found) == 1 else None
+    return key_id if isinstance(key_id, str) else None
+
+
+def normalize_trust_proof(proof: Any, discovery: Any) -> Any:
+    """The trust proof with each signatures entry that is in the form the
+    reference authority serves rewritten in the Section 4.2 form; any other
+    proof is returned as it is.
+
+    The served entry names its key by keyVersion, a number, and has no keyId.
+    Its keyId becomes the one that discovery, the document as the authority
+    served it, gives the key of that version: keyId of the publicKeys entry
+    whose version it is for an Ed25519 signature, and pqcKeyId of that entry
+    for an ML-DSA-65 one. The algorithm label "ed25519" becomes "Ed25519". An
+    entry whose keyVersion names no key, or more than one, is left as it is,
+    so verify_trust_proof rejects the proof for an entry without a keyId."""
+    signatures = proof.get("signatures") if isinstance(proof, dict) else None
+    if not isinstance(signatures, list):
+        return proof
+    rewritten, changed = [], False
+    for entry in signatures:
+        key_id = None
+        if isinstance(entry, dict) and "keyId" not in entry and type(entry.get("keyVersion")) in (int, float):
+            algorithm = entry.get("algorithm")
+            if isinstance(algorithm, str):
+                algorithm = _SERVED_ALGORITHMS.get(algorithm, algorithm)
+                key_id = _served_key_id(discovery, entry["keyVersion"], algorithm)
+        if key_id is None:
+            rewritten.append(entry)
+            continue
+        rest = {name: value for name, value in entry.items() if name != "keyVersion"}
+        rewritten.append({**rest, "keyId": key_id, "algorithm": algorithm})
+        changed = True
+    return {**proof, "signatures": rewritten} if changed else proof
+
+
+def _issuers(discovery: dict[str, Any]) -> set[str]:
+    """The DIDs a discovery document names its authority by: authorityDid,
+    and the registryDid of the form the reference authority serves, the DID
+    that authority issues its proofs as."""
+    issuers = {discovery["authorityDid"]}
+    registry = discovery.get("registryDid")
+    if isinstance(registry, str) and registry.startswith("did:"):
+        issuers.add(registry)
+    return issuers
+
+
 # Transparency log (Sections 5.4 to 5.6, RFC 9162 Section 2.1)
 
 
@@ -1211,15 +1343,26 @@ class AtpClient:
         such as get_revocations returns, a proof whose did an entry revokes is
         rejected with REVOKED, as verify_trust_proof describes.
 
+        A discovery document and a proof in the form the reference authority
+        serves are first rewritten in the Section 7.1 and 4.2 forms, as
+        normalize_discovery and normalize_trust_proof describe, and the
+        document's registryDid, when it carries one, is a trusted issuer
+        beside its authorityDid. Every check after that is the same.
+
         When get_discovery raises AtpError, verify raises it instead of
         returning a result: the proof is then unverified, which is not a
         Section 4.4 rejection of it."""
-        discovery = self.get_discovery()
+        served = self.get_discovery()
+        discovery = normalize_discovery(served)
         checked = verify_discovery(discovery)
         if not checked.valid:
             return VerifyResult(False, checked.category, f"discovery document: {checked.reason}")
         return verify_trust_proof(
-            proof, discovery["publicKeys"], discovery["authorityDid"], now=now, revocations=revocations
+            normalize_trust_proof(proof, served),
+            discovery["publicKeys"],
+            _issuers(discovery),
+            now=now,
+            revocations=revocations,
         )
 
     def _get(self, path: str) -> tuple[Any, Any]:
