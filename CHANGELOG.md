@@ -427,6 +427,20 @@ Versions follow the OpenA2A spec-family ladder `MAJOR.MINOR.PATCH-{draft|rcN|fin
 
 ### Fixed
 
+- The README Quick Start piped whatever the proof request answered into `jq '.proof'`, so with
+  an HTTP error status (410 for an agent the authority has deactivated) it wrote `null` to
+  `proof.json` and sent that to the verify endpoint. It now requests with `curl -fsS`, which
+  fails on an HTTP error status and prints it, keeps the object under `proof` only when it is
+  a non-empty object (`jq -e '.proof | objects | select(length > 0)'`), and sends the verify
+  request only after both; otherwise `proof.json` is left empty and no verify request is sent.
+  `scripts/check_guides.py` now runs the Quick Start block as it runs the guides' blocks: with
+  the recorded proof, with HTTP 410 and 404, and with a 200 answer whose `proof` is null, an
+  empty object or absent. Its `curl` stub prints an error under `-s` when `-S` is given, as
+  `curl` does. Not done here: the sample DID is one the reference authority answered with a
+  proof on 2026-10-12 and has since been reported to answer with HTTP 410, and its discovery
+  document names a `did:atp:` authority DID that its proof endpoint refuses (see
+  `docs/reference-implementation.md`); both are corrected in the authority. No workflow runs
+  the conformance scripts against the authority at a release.
 - Nothing in this repository read a Section 8.1 revocation response the way a relying party
   does, or sent the Section 7.2 batch body. The Python and TypeScript clients checked the
   members of a revocation response (`verify_revocation_list`) and applied no entry to a proof,

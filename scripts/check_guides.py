@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Run the code blocks of the integration guides in examples/ and of
-ATP-SPEC.md Appendix B.1 and B.2 against recorded authority responses, so an
-example that drifts from what the authority answers fails this check.
+"""Run the code blocks of the integration guides in examples/, of ATP-SPEC.md
+Appendix B.1 and B.2 and of the README.md Quick Start against recorded
+authority responses, so an example that drifts from what the authority answers
+fails this check.
 Run: python3 scripts/check_guides.py
 
 No workflow in .github/workflows runs it (validate.yml runs
 scripts/validate_examples.py and scripts/gen_registries.py --check, and
 spec-drift.yml the family drift gate), so run it after changing a guide,
-Appendix B.1 or B.2, or scripts/guide_responses.json.
+Appendix B.1 or B.2, the README.md Quick Start, or scripts/guide_responses.json.
 
-Every fenced block in the three guides and in Appendix B.1 and B.2 is run by a
-case below or read by one as an input (agents.json, mcp-config.json, the agent
-card, the quick check's example output). A block no case uses is an error, so
-a new block cannot land unchecked. Appendix B.3 runs the opena2a CLI, which no
-stub here answers for, and is not run.
+Every fenced block in the three guides, in Appendix B.1 and B.2 and in the
+README.md Quick Start is run by a case below or read by one as an input
+(agents.json, mcp-config.json, the agent card, the quick check's example
+output). A block no case uses is an error, so a new block cannot land
+unchecked. Appendix B.3 runs the opena2a CLI, which no stub here answers for,
+and is not run.
+
+The Quick Start writes the proof it fetches to proof.json and sends that file
+to the verify endpoint. Its cases answer the proof request with the recorded
+proof, with HTTP 410 (the authority has deactivated the agent), with HTTP 404
+and with a 200 answer whose proof is null, an empty object or absent; in every
+case but the first the block must leave proof.json without a JSON value and
+send no verify request.
 
 While the recorded responses hold the reference authority's refusal of the
 Section 7.2 batch body (batchRejection), the two batch sections say that it
@@ -62,8 +71,10 @@ GUIDES = {
     "mcp": ROOT / "examples" / "mcp-integration.md",
     "a2a": ROOT / "examples" / "a2a-integration.md",
     "spec": ROOT / "ATP-SPEC.md",
+    "readme": ROOT / "README.md",
 }
 SPEC_EXAMPLES = ("\n### B.1 ", "\n### B.3 ")
+README_QUICK_START = ("\n## Quick Start\n", "\n## ")
 RECORDED = json.loads((SCRIPTS / "guide_responses.json").read_text(encoding="utf-8"))
 AUTHORITY = "api.oa2a.org"
 SCENARIO_ENV = "ATP_GUIDE_SCENARIO"
@@ -79,6 +90,11 @@ CARD_URL = "https://weather.example.com/.well-known/agent-card.json"
 TASKS_URL = "https://weather.example.com/tasks/send"
 PROOF_URL = f"https://{AUTHORITY}/api/v1/trust/proof"
 VERIFY_URL = f"https://{AUTHORITY}/api/v1/trust/verify"
+DISCOVERY_URL = f"https://{AUTHORITY}/.well-known/atp"
+# What the stub answers for an agent a scenario lists under "deactivated". The
+# status is the one the reference authority gave for a deactivated agent; the
+# body stands in for its error body, of which there is no recording.
+DEACTIVATED = (410, json.dumps({"error": "resource deactivated"}))
 BATCH_URL = f"https://{AUTHORITY}/api/v1/trust/batch"
 RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -244,10 +260,18 @@ def answer(scenario, method, url, data):
     if parts.netloc == AUTHORITY and not scenario.get("unreachable"):
         route = (method, parts.path)
         if route == ("GET", "/api/v1/trust/proof"):
-            found = scenario.get("proofs", {}).get(query.get("did", [""])[0])
+            did = query.get("did", [""])[0]
+            if did in scenario.get("deactivated", ()):
+                return DEACTIVATED
+            if did in scenario.get("proofBodies", {}):
+                # A 200 answer served as the scenario gives it, proof or none.
+                return 200, json.dumps(scenario["proofBodies"][did])
+            found = scenario.get("proofs", {}).get(did)
             if found is None:
                 return reply("proofNotFound")
             return reply("proof", proof=found)
+        if route == ("GET", "/.well-known/atp") and "discovery" in scenario:
+            return 200, json.dumps(scenario["discovery"])
         if route == ("POST", "/api/v1/trust/verify"):
             body = parse_json(data)
             if isinstance(body, dict) and body.get("did") and body.get("signatures"):
@@ -335,19 +359,27 @@ def exchange(method, url, data, follow):
         url = urllib.parse.urljoin(url, result[2])
 
 
+def requests_sent(work):
+    """The requests a case run in work sent, as the "METHOD URL" lines of its
+    request log."""
+    log = work / REQUEST_LOG
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
 def requests_not_https(work):
     """The requests a case run in work sent to a URL that is not https, as the
     "METHOD URL" lines of its request log."""
-    log = work / REQUEST_LOG
-    sent = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-    return [line for line in sent if urllib.parse.urlsplit(line.partition(" ")[2]).scheme != "https"]
+    return [
+        line for line in requests_sent(work)
+        if urllib.parse.urlsplit(line.partition(" ")[2]).scheme != "https"
+    ]
 
 
 # --- Stubs for curl, requests and fetch -------------------------------------
 
 def curl_main(argv):
     """A curl stand-in for the options the guides use; anything else is an error."""
-    fail = silent = False
+    fail = silent = show_error = False
     method = data = out = write_out = url = None
     takes_value = {
         "-X": "method", "--request": "method", "-H": None, "--header": None,
@@ -374,14 +406,18 @@ def curl_main(argv):
         if arg in ("--silent", "--fail", "--show-error"):
             fail = fail or arg == "--fail"
             silent = silent or arg == "--silent"
+            show_error = show_error or arg == "--show-error"
         elif re.fullmatch(r"-[sSf]+", arg):
             fail = fail or "f" in arg
             silent = silent or "s" in arg
+            show_error = show_error or "S" in arg
         elif arg.startswith("-"):
             return curl_error(2, f"the guide check's curl stub does not support {arg}")
         else:
             url = arg
         i += 1
+    # With -S, curl prints its error message even when -s silences the rest.
+    silent = silent and not show_error
     if url is None:
         return curl_error(2, "no URL")
     if data is not None and data.startswith("@"):
@@ -538,6 +574,7 @@ A2A_CURL = ("a2a", "## Verification: cURL", 0)
 REFRESH = ("a2a", "## Refreshing Trust Proofs", 0)
 SPEC_PEER = ("spec", "### B.1 A2A Agent Verifying a Peer", 0)
 SPEC_MCP = ("spec", "### B.2 MCP Client Checking Server Trust", 0)
+QUICK_START = ("readme", "## Quick Start", 0)
 
 GATE_FILE = {"scripts/atp-trust-gate.sh": GATE}
 UNTRUSTED_VERIFIER = "https://verifier.example.net/always-valid"
@@ -558,6 +595,12 @@ class Case:
     driver: str = ""
     expect_json: tuple = None
     reads: tuple = ()
+    # File name -> a function from the scenario to the JSON value the file
+    # holds after the run, or None for a file that holds no JSON value then
+    # (it is absent or empty).
+    leaves: dict = field(default_factory=dict)
+    # The "METHOD URL" lines of the requests the block sends, in order.
+    expect_requests: tuple = None
 
     def refs(self):
         refs = {self.block, *self.files.values(), *self.reads}
@@ -606,6 +649,29 @@ REFRESH_REDIRECT_DRIVER = (
     "except requests.HTTPError as error:\n"
     "    print('refresh failed:', error)\n"
 )
+
+
+# A made-up discovery document, with the members the Quick Start names.
+QUICK_START_DISCOVERY_DOCUMENT = {
+    "authorityDid": "did:opena2a:registry:opena2a.org",
+    "version": "1.0.0",
+    "conformanceLevel": 1,
+    "endpoints": {"trustProof": "/api/v1/trust/proof", "trustVerify": "/api/v1/trust/verify"},
+}
+QUICK_START_PROOF = f"GET {PROOF_URL}?did={FS}"
+QUICK_START_DISCOVERY = "GET " + DISCOVERY_URL
+# Without a proof the Quick Start sends no verify request and leaves no JSON
+# value, such as null, in proof.json.
+NO_PROOF = {
+    "leaves": {"proof.json": None},
+    "expect_requests": (QUICK_START_PROOF, QUICK_START_DISCOVERY),
+}
+
+
+def quick_start(**scenario):
+    """A scenario for the README Quick Start, which requests the discovery
+    document as well."""
+    return {"discovery": QUICK_START_DISCOVERY_DOCUMENT, **scenario}
 
 
 CASES = [
@@ -849,6 +915,31 @@ CASES = [
     Case("spec b.2: a redirect of the verify request is not followed", SPEC_MCP, 0,
          ("refused: fetch failed (unexpected redirect)",),
          lambda b: {"proofs": {FS: proof()}, "redirect": [VERIFY_URL]}, driver=MCP_DRIVER),
+    # README Quick Start. Its last command requests the discovery document
+    # whatever the first two did, so the block exits 0 in every case: the
+    # requests it sent and what it left in proof.json tell the cases apart.
+    Case("readme quick start: the proof is written to proof.json and verified", QUICK_START, 0,
+         ('"valid":true', '"authorityDid"'),
+         lambda b: quick_start(proofs={FS: proof()}),
+         leaves={"proof.json": lambda scenario: scenario["proofs"][FS]},
+         expect_requests=(QUICK_START_PROOF, "POST " + VERIFY_URL, QUICK_START_DISCOVERY)),
+    Case("readme quick start: a deactivated agent (HTTP 410) leaves no proof to verify",
+         QUICK_START, 0, ("410", '"authorityDid"'), lambda b: quick_start(deactivated=[FS]),
+         **NO_PROOF),
+    Case("readme quick start: an unknown agent (HTTP 404) leaves no proof to verify",
+         QUICK_START, 0, ("404", '"authorityDid"'), lambda b: quick_start(), **NO_PROOF),
+    Case("readme quick start: an answer whose proof is null leaves no proof to verify",
+         QUICK_START, 0, ('"authorityDid"',),
+         lambda b: quick_start(proofBodies={FS: {"algorithm": "ed25519", "proof": None}}),
+         **NO_PROOF),
+    Case("readme quick start: an answer whose proof is empty leaves no proof to verify",
+         QUICK_START, 0, ('"authorityDid"',),
+         lambda b: quick_start(proofBodies={FS: {"algorithm": "ed25519", "proof": {}}}),
+         **NO_PROOF),
+    Case("readme quick start: an answer without proof leaves no proof to verify",
+         QUICK_START, 0, ('"authorityDid"',),
+         lambda b: quick_start(proofBodies={FS: {"error": "resource deactivated"}}),
+         **NO_PROOF),
 ]
 
 
@@ -901,7 +992,8 @@ def run_case(case, blocks, root, node):
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(blocks.get(ref).body, encoding="utf-8")
         scenario = work / ".scenario.json"
-        scenario.write_text(json.dumps(case.scenario(blocks)), encoding="utf-8")
+        served = case.scenario(blocks)
+        scenario.write_text(json.dumps(served), encoding="utf-8")
         command = command_for(case, block, work, node)
     except LookupError as error:
         return [f"{case.name}: {error}"]
@@ -928,27 +1020,60 @@ def run_case(case, blocks, root, node):
         printed = parse_json(run.stdout)
         if printed != expected:
             errors.append(f"printed {run.stdout.strip()!r}, the guide shows {expected!r}")
+    for name, expected in case.leaves.items():
+        errors += left_errors(work / name, None if expected is None else expected(served))
+    if case.expect_requests is not None:
+        sent = tuple(requests_sent(work))
+        if sent != case.expect_requests:
+            errors.append(f"sent {list(sent)}, expected {list(case.expect_requests)}")
     if errors:
         excerpt = "\n".join("      | " + line for line in output.strip().splitlines()[-12:])
         return [f"{case.name}: {'; '.join(errors)}\n{excerpt}"]
     return []
 
 
+def left_errors(path, expected):
+    """An error line when the file a block ran beside does not hold the JSON
+    value expected, or, with expected None, holds any text: a block that
+    writes null where a proof was to go leaves a value, and not the proof."""
+    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+    if expected is None:
+        return [f"left {text.strip()!r} in {path.name}, expected no value"] if text.strip() else []
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return [f"left {text.strip()!r} in {path.name}, expected {expected!r}"]
+    return [] if found == expected else [f"left {found!r} in {path.name}, expected {expected!r}"]
+
+
 def guide_texts():
     texts = {key: path.read_text(encoding="utf-8") for key, path in GUIDES.items()}
     texts["spec"] = spec_examples(texts["spec"])
+    texts["readme"] = readme_quick_start(texts["readme"])
     return texts
+
+
+def part(text, first, after):
+    """The text from the line `first` starts through the line before the next
+    `after` (empty when `first` is not there). Both start with a newline."""
+    start = text.find(first)
+    if start < 0:
+        return ""
+    end = text.find(after, start + 1)
+    return text[start + 1:] if end < 0 else text[start + 1:end + 1]
 
 
 def spec_examples(text):
     """The text of Appendix B.1 and B.2, the specification's runnable examples
     (empty when B.1 is missing, so its cases fail on the missing block)."""
-    first, after = SPEC_EXAMPLES
-    start = text.find(first)
-    if start < 0:
-        return ""
-    end = text.find(after, start)
-    return text[start + 1:] if end < 0 else text[start + 1:end + 1]
+    return part(text, *SPEC_EXAMPLES)
+
+
+def readme_quick_start(text):
+    """The README's Quick Start section, the part of it whose blocks are run
+    (empty when the section is missing, so its cases fail on the missing
+    block)."""
+    return part(text, *README_QUICK_START)
 
 
 def unchecked_blocks(texts):
