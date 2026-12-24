@@ -4,8 +4,12 @@
 It serves the specification's own examples: the Section 7.1 discovery
 document, the Section 3.2 DID document, the Section 4.2 trust proof (issued
 for the requested DID, re-dated to the current time so it has not expired), a
-verification result, the Section 5.1 log entry, and the Section 8.1
-revocation response. A revocation request with `since` gets the page of that
+verification result, the Section 5.4 inclusion proof, the Section 5.5
+consistency proof, the signed tree head both proofs end at, the Section 5.1
+log entry at the log index of the inclusion proof, and the Section 8.1
+revocation response. It has the inclusion proof of that index and the
+consistency proof of those two sizes only, and answers a request for another
+with HTTP 404. A revocation request with `since` gets the page of that
 cursor: the entries of the example revoked at or after it, and `nextSince`,
 which a page without entries carries too (the `since` it was asked with, so
 the reader's cursor stays where it is). It answers the Section 7.2 batch
@@ -17,6 +21,7 @@ one that names its agents under `packages`, with HTTP 400.
 one member and expect the test that checks it to fail. Keys are the endpoint
 names below; a value is a function that edits the example in place, a string
 served as the body, or an integer HTTP status served with an empty body.
+`routes` maps each GET path to its endpoint name, so a test can move one.
 `requests` lists the method and path of every request received.
 
 Run: python3 scripts/fixture_authority.py [port]. It exits 1 with one error
@@ -45,6 +50,8 @@ EXAMPLES = {
     "did": "### 3.2 DID Document",
     "proof": "### 4.2 Trust Proof Format",
     "log": "### 5.1 Structure",
+    "inclusion": "### 5.4 Inclusion Proof",
+    "consistency": "### 5.5 Consistency Proof",
     "revocations": "### 8.1 Trust Proof Revocation",
 }
 
@@ -147,6 +154,10 @@ class FixtureAuthority(ThreadingHTTPServer):
             raise CannotServe(f"port {port}: {exc.strerror or exc}") from None
         self.examples = examples
         self.overrides = {}
+        self.routes = {
+            **Handler.ROUTES,
+            f"/api/v1/transparency/proof/{examples['inclusion']['logIndex']}": "inclusion",
+        }
         self.requests = []
         self.url = f"http://{f'[{host}]' if ipv6 else host}:{self.server_address[1]}"
 
@@ -154,7 +165,10 @@ class FixtureAuthority(ThreadingHTTPServer):
         if endpoint == "verify":
             body = {"valid": True}
         elif endpoint == "log":
-            body = {"entries": [copy.deepcopy(self.examples["log"])]}
+            index = self.examples["inclusion"]["logIndex"]
+            body = {"entries": [{**copy.deepcopy(self.examples["log"]), "logIndex": index}]}
+        elif endpoint == "sth":
+            body = copy.deepcopy(self.examples["consistency"]["toSignedTreeHead"])
         elif endpoint == "batch":
             dids = batch_agents(request)
             if dids is None:
@@ -168,6 +182,10 @@ class FixtureAuthority(ThreadingHTTPServer):
             body = revocation_page(body, query["since"][0])
             if body is None:
                 return 400, json.dumps({"error": "since is not an RFC 3339 date-time"})
+        if endpoint == "consistency":
+            sizes = {"from": [str(body["fromSize"])], "to": [str(body["toSize"])]}
+            if query != sizes:
+                return 404, ""
         did = query.get("did", [""])[0]
         if endpoint == "proof":
             now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -188,6 +206,8 @@ class Handler(BaseHTTPRequestHandler):
         "/.well-known/atp": "discovery",
         "/api/v1/trust/proof": "proof",
         "/api/v1/transparency/trust-proofs": "log",
+        "/api/v1/transparency/sth": "sth",
+        "/api/v1/transparency/consistency": "consistency",
         "/api/v1/trust/revocations": "revocations",
     }
 
@@ -218,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/v1/did/"):
             self.respond("did")
         else:
-            self.respond(self.ROUTES.get(path))
+            self.respond(self.server.routes.get(path))
 
     def do_POST(self):
         request = self.rfile.read(int(self.headers.get("Content-Length") or 0))

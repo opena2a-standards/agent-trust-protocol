@@ -79,7 +79,7 @@ go run . ../../fixtures
 
 The verifier prints each fixture's expected and observed result, then a summary line of passes and failures.
 
-Where it stops today: the transparency-log read endpoint that ATP-SPEC names for the reference authority, `/api/v1/transparency/trust-proofs`, answered HTTP 404 on 2026-10-08, so the live log cannot yet be audited from outside.
+Where it stops today: on 2026-12-24 the reference authority listed its log entries at the route its discovery document declares, but served its tree head, inclusion proofs and consistency proofs in other forms than Sections 5.4 to 5.6 define, so a verifier of those forms cannot yet audit the live log. [reference-implementation.md](reference-implementation.md#conformance-run) records the answers.
 
 Who acts: the auditor or GRC reader, and the trust authority that keeps the log.
 

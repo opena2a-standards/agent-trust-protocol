@@ -24,6 +24,7 @@ import ipaddress
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -34,6 +35,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -3718,9 +3720,14 @@ LEVEL2 = [
     "Transparency log endpoint returns data",
     "Log entries have structure",
     "Revocations endpoint returns data",
+    "Signed tree head matches its schema",
+    "Inclusion proof matches its schema and the tree head",
+    "Consistency proof matches its schema and the tree head",
 ]
 T1 = dict(zip(range(1, 15), LEVEL1))
-T2 = dict(zip(range(1, 4), LEVEL2))
+T2 = dict(zip(range(1, 7), LEVEL2))
+# The Level 2 tests that read an endpoint the discovery document declares.
+LOG_TESTS = [T2[n] for n in (1, 2, 4, 5, 6)]
 COSIGNED = validate_examples.sigstore_example()["signatures"]
 SHARED_CURL_OPTIONS = ("--path-as-is", "--connect-timeout", "--max-time")
 TRANSPORT_REFUSED = "the authority URL is neither https nor http to a loopback address literal (Section 7.1)"
@@ -3892,14 +3899,21 @@ class ConformanceScriptTest(unittest.TestCase):
     authority: the spec's examples pass every test, and removing or corrupting
     one member fails exactly the tests that check it."""
 
+    AT_ONCE = 4  # the cases probes() runs side by side, each with its own authority
+
     @classmethod
     def setUpClass(cls):
         cls.authority = fixture_authority.serve()
+        cls.idle = queue.SimpleQueue()
+        for authority in (cls.authority, *(fixture_authority.serve() for _ in range(cls.AT_ONCE - 1))):
+            cls.idle.put(authority)
 
     @classmethod
     def tearDownClass(cls):
-        cls.authority.shutdown()
-        cls.authority.server_close()
+        for _ in range(cls.AT_ONCE):
+            authority = cls.idle.get()
+            authority.shutdown()
+            authority.server_close()
 
     def run_scripts(self, url=None, env=None, authority=None, **overrides):
         authority = authority or self.authority
@@ -3919,16 +3933,33 @@ class ConformanceScriptTest(unittest.TestCase):
         ]
         return run, failed
 
-    def probe(self, expected, **overrides):
-        run, failed = self.run_scripts(**overrides)
+    def assert_failed(self, expected, run, failed):
         self.assertEqual(failed, expected, run.stdout)
         self.assertEqual(run.returncode, len(expected), run.stdout)
+
+    def probe(self, expected, **overrides):
+        run, failed = self.run_scripts(**overrides)
+        self.assert_failed(expected, run, failed)
         return run
 
     def probes(self, cases):
-        for label, expected, overrides in cases:
+        """Probe each case, AT_ONCE at a time, and report each as a subtest.
+        Returns, for each case, its run and the requests its authority received."""
+        cases = list(cases)
+
+        def outcome(case):
+            authority = self.idle.get()
+            try:
+                return *self.run_scripts(authority=authority, **case[2]), list(authority.requests)
+            finally:
+                self.idle.put(authority)
+
+        with ThreadPoolExecutor(self.AT_ONCE) as pool:
+            outcomes = list(pool.map(outcome, cases))
+        for (label, expected, _), (run, failed, _) in zip(cases, outcomes):
             with self.subTest(label):
-                self.probe(expected, **overrides)
+                self.assert_failed(expected, run, failed)
+        return [(run, requests) for run, _, requests in outcomes]
 
     def received(self, part):
         """The requests of the last run that contain part."""
@@ -3937,7 +3968,7 @@ class ConformanceScriptTest(unittest.TestCase):
     def test_spec_examples_pass_every_test(self):
         run = self.probe([])
         self.assertIn("=== Results: 14 passed, 0 failed ===", run.stdout)
-        self.assertIn("=== Level 2 Results: 3 passed, 0 failed ===", run.stdout)
+        self.assertIn("=== Level 2 Results: 6 passed, 0 failed ===", run.stdout)
 
     def test_authority_from_the_issue_fails(self):
         def proof(body):
@@ -3954,11 +3985,11 @@ class ConformanceScriptTest(unittest.TestCase):
 
     def test_discovery_probes(self):
         self.probes([
-            ("HTML body", LEVEL1, {"discovery": "<html><body>ATP</body></html>"}),
+            ("HTML body", LEVEL1 + LOG_TESTS, {"discovery": "<html><body>ATP</body></html>"}),
             ("no authorityDid", [T1[2]] + LEVEL1[3:], {"discovery": pop("authorityDid")}),
             ("no version", [T1[2]], {"discovery": pop("version")}),
             ("version 2.0", [T1[2]], {"discovery": put(version="2.0")}),
-            ("empty endpoints", [T1[2]], {"discovery": put(endpoints={})}),
+            ("empty endpoints", [T1[2]] + LOG_TESTS, {"discovery": put(endpoints={})}),
             ("empty endpoint string", [T1[2]],
              {"discovery": inside("endpoints", put(trustProof=""))}),
             ("no conformanceLevel", [T1[3]], {"discovery": pop("conformanceLevel")}),
@@ -4046,7 +4077,7 @@ class ConformanceScriptTest(unittest.TestCase):
         self.assertEqual(failed, LEVEL1 + LEVEL2, run.stdout)
         self.assertEqual(self.authority.requests, [
             "GET /x/../.well-known/atp",
-            "GET /x/../api/v1/transparency/trust-proofs?limit=5",
+            "GET /x/../.well-known/atp",
             "GET /x/../api/v1/trust/revocations?since=2026-01-01T00:00:00Z",
         ])
 
@@ -4144,7 +4175,7 @@ class ConformanceScriptTest(unittest.TestCase):
             with self.subTest(form):
                 run = self.probe([], url=f"http://[{form}]:{port}", authority=authority)
                 self.assertIn("=== Results: 14 passed, 0 failed ===", run.stdout)
-                self.assertIn("=== Level 2 Results: 3 passed, 0 failed ===", run.stdout)
+                self.assertIn("=== Level 2 Results: 6 passed, 0 failed ===", run.stdout)
                 self.assertIn("GET /.well-known/atp", authority.requests)
 
     def test_authority_url_the_transport_rule_refuses_gets_no_request(self):
@@ -4215,16 +4246,19 @@ class ConformanceScriptTest(unittest.TestCase):
         with a Content-Length, in chunks or ended by closing the connection,
         under the default limit and under ATP_MAX_BODY_BYTES, which 010000
         sets to 10000 bytes, not to the octal 4096. JSON allows the spaces that
-        pad the body; its last byte is a newline, which the count includes."""
+        pad the body; its last byte is a newline, which the count includes. The
+        body, read as a discovery document, declares a transparency log, which
+        is requested when the document is within the limit."""
+        body = b'{"endpoints": {"transparencyLog": "/log"}}'
         for limit, env in ((1048576, {}), (10000, {"ATP_MAX_BODY_BYTES": "010000"})):
             for framing in FRAMINGS:
                 for size in (limit, limit + 1):
                     with self.subTest(limit=limit, framing=framing, size=size):
-                        server = BodyServer(b"{}".ljust(size - 1) + b"\n", framing)
+                        server = BodyServer(body.ljust(size - 1) + b"\n", framing)
                         self.addCleanup(server.stop)
                         run, failed = self.run_scripts(url=server.url, env=env)
                         server.stop()
-                        self.assertEqual(server.sent, [size] * 3, run.stdout)
+                        self.assertEqual(server.sent, [size] * (4 if size == limit else 3), run.stdout)
                         for name in (T1[1], T2[1], T2[3]):
                             failure = f"FAIL: {name} ({SIZE_LIMIT.format(limit)})"
                             if size > limit:
@@ -4272,7 +4306,7 @@ class ConformanceScriptTest(unittest.TestCase):
         self.assertEqual(failed, LEVEL1 + LEVEL2, run.stdout)
         self.assertEqual(self.authority.requests, [
             "GET /{a,b}/.well-known/atp",
-            "GET /{a,b}/api/v1/transparency/trust-proofs?limit=5",
+            "GET /{a,b}/.well-known/atp",
             "GET /{a,b}/api/v1/trust/revocations?since=2026-01-01T00:00:00Z",
         ])
 
@@ -4374,17 +4408,154 @@ class ConformanceScriptTest(unittest.TestCase):
         ])
 
     def test_transparency_log_probes(self):
-        entry = self.authority.examples["log"]
+        """T2.5 asks for the proof of a listed entry, or of the last entry of
+        the tree head when no listed entry has an index the head covers; the
+        fixture authority has the proof of the entry it lists only."""
+        listed = self.authority.examples["inclusion"]["logIndex"]
+        entry = {**self.authority.examples["log"], "logIndex": listed}
         self.probes([
             ("bare array of entries", [], {"log": json.dumps([entry])}),
-            ("HTML body", [T2[1], T2[2]], {"log": "<html></html>"}),
-            ("no entries", [T2[2]], {"log": '{"entries": []}'}),
-            ("string entry", [T2[2]], {"log": '{"entries": ["FAKE"]}'}),
+            ("HTML body", [T2[1], T2[2], T2[5]], {"log": "<html></html>"}),
+            ("no entries", [T2[2], T2[5]], {"log": '{"entries": []}'}),
+            ("string entry", [T2[2], T2[5]], {"log": '{"entries": ["FAKE"]}'}),
             ("entry without timestamp", [T2[2]], {"log": first("entries", pop("timestamp"))}),
             ("timestamp at epoch second -1", [],
              {"log": first("entries", put(timestamp="1969-12-31T23:59:59Z"))}),
             ("entry without entryType", [T2[2]], {"log": first("entries", pop("entryType"))}),
-            ("negative logIndex", [T2[2]], {"log": first("entries", put(logIndex=-1))}),
+            ("negative logIndex", [T2[2], T2[5]], {"log": first("entries", put(logIndex=-1))}),
+        ])
+
+    MOVED = {
+        "transparencyLog": ("/log/entries", "/api/v1/transparency/trust-proofs"),
+        "transparencySth": ("/log/sth", "/api/v1/transparency/sth"),
+        "transparencyProof": ("/log/{index}/proof", "/api/v1/transparency/proof/3"),
+        "transparencyConsistency": ("/log/consistency", "/api/v1/transparency/consistency"),
+    }
+
+    def test_log_routes_are_the_ones_discovery_declares(self):
+        """An authority that serves its log, tree head and proofs at paths of
+        its own, and nothing at the Section 7.1 example's, passes every test."""
+        moved = fixture_authority.serve()
+        self.addCleanup(moved.server_close)
+        self.addCleanup(moved.shutdown)
+        for path, example in self.MOVED.values():
+            moved.routes[path.replace("{index}", "3")] = moved.routes.pop(example)
+        declared = {name: path for name, (path, _) in self.MOVED.items()}
+        self.probe([], authority=moved, discovery=inside("endpoints", put(**declared)))
+        self.assertEqual(
+            [request for request in moved.requests if "/log" in request or "transparency" in request],
+            ["GET /log/entries?limit=5", "GET /log/sth", "GET /log/3/proof",
+             "GET /log/consistency?from=4&to=8"],
+        )
+
+    def test_log_endpoint_with_a_query_gets_the_parameters_after_an_ampersand(self):
+        path = "/api/v1/transparency/trust-proofs?v=1"
+        self.probe([], discovery=inside("endpoints", put(transparencyLog=path)))
+        self.assertEqual(self.received("trust-proofs"), [f"GET {path}&limit=5"])
+
+    def test_log_endpoint_discovery_does_not_declare(self):
+        """The log and the tree head have no path but the declared one. The two
+        proofs have the paths Sections 5.4 and 5.5 give."""
+        for name, expected in (("transparencyLog", [T2[1], T2[2], T2[5]]),
+                               ("transparencySth", [T2[4], T2[5], T2[6]])):
+            with self.subTest(name):
+                run = self.probe(expected, discovery=inside("endpoints", pop(name)))
+                self.assertIn(f"FAIL: {T2[1 if name == 'transparencyLog' else 4]} "
+                              f"(discovery has no endpoints.{name})", run.stdout)
+        with self.subTest("transparencyProof"):
+            self.probe([], discovery=inside("endpoints", pop("transparencyProof")))
+            self.assertEqual(self.received("/proof/"), ["GET /api/v1/transparency/proof/3"])
+            self.assertEqual(self.received("consistency"),
+                             ["GET /api/v1/transparency/consistency?from=4&to=8"])
+
+    def test_log_endpoint_that_is_not_a_path_fails_without_a_request(self):
+        """As for endpoints.trustProof: a value appended to the authority URL
+        must not name another host or end the path."""
+        cases = {"transparencyLog": [T2[1], T2[2], T2[5]], "transparencySth": [T2[4], T2[5], T2[6]],
+                 "transparencyProof": [T2[5]], "transparencyConsistency": [T2[6]]}
+        for value, reason in ((".attacker.example/{index}", "does not start with /"),
+                              ("/{index}#x", "holds #, whitespace or a control character")):
+            for name, (run, requests) in zip(cases, self.probes(
+                (f"{name} {value}", expected, {"discovery": inside("endpoints", put(**{name: value}))})
+                for name, expected in cases.items()
+            )):
+                with self.subTest(name=name, value=value):
+                    self.assertIn(f"FAIL: {cases[name][0]} (endpoints.{name} {reason})", run.stdout)
+                    sent = [request for request in requests if re.search("attacker|index|#", request)]
+                    self.assertEqual(sent, [])
+
+    def test_inclusion_endpoint_without_an_index_fails_without_a_request(self):
+        path = "/api/v1/transparency/proof"
+        run = self.probe([T2[5]], discovery=inside("endpoints", put(transparencyProof=path)))
+        self.assertIn("(endpoints.transparencyProof has no {index})", run.stdout)
+        self.assertEqual(self.received("transparency/proof"), [])
+
+    def test_inclusion_proof_is_of_an_entry_the_tree_head_covers(self):
+        """A log lists entries it has not yet put under a tree head: the proof
+        asked for is of the first listed entry the head covers, or of the last
+        entry it covers when it covers none of them."""
+        entry = self.authority.examples["log"]
+        for indexes, requested in (((9, 8, 3, 2), 3), ((9, 8), 7)):
+            with self.subTest(indexes):
+                log = json.dumps({"entries": [{**entry, "logIndex": index} for index in indexes]})
+                self.probe([] if requested == 3 else [T2[5]], log=log)
+                self.assertEqual(self.received("transparency/proof"),
+                                 [f"GET /api/v1/transparency/proof/{requested}"])
+
+    def test_signed_tree_head_probes(self):
+        """The proofs are asked for against the tree head, so they fail with it."""
+        failed = [T2[4], T2[5], T2[6]]
+        self.probes([
+            ("HTML body", failed, {"sth": "<html></html>"}),
+            ("not found", failed, {"sth": 404}),
+            ("no signedBy", failed, {"sth": pop("signedBy")}),
+            ("rootHash without its prefix", failed, {"sth": put(rootHash="ab" * 32)}),
+            ("hex signature", [], {"sth": put(signature="ab" * 64)}),
+            ("algorithm member", failed, {"sth": put(algorithm="rfc6962-sha256")}),
+            ("string treeSize", failed, {"sth": put(treeSize="8")}),
+            ("another root", [T2[5], T2[6]], {"sth": put(rootHash="SHA256:" + "ab" * 32)}),
+            ("one entry", [T2[5], T2[6]], {"sth": put(treeSize=1)}),
+            ("no entry", [T2[5], T2[6]], {"sth": put(treeSize=0)}),
+        ])
+        run = self.probe(failed, sth=pop("signedBy"))
+        self.assertIn("(not met: signedBy, body matches schemas/signed-tree-head-v1.schema.json)",
+                      run.stdout)
+        self.assertEqual(self.received("transparency/proof") + self.received("consistency"), [])
+
+    def test_inclusion_proof_probes(self):
+        head = "signedTreeHead"
+        flat = {"logIndex": 3, "treeSize": 8, "rootHash": "ab" * 32, "proofHashes": ["cd" * 32]}
+        self.probes([
+            ("flat form with bare hexadecimal hashes", [T2[5]], {"inclusion": json.dumps(flat)}),
+            ("HTML body", [T2[5]], {"inclusion": "<html></html>"}),
+            ("array body", [T2[5]], {"inclusion": "[]"}),
+            ("no leafHash", [T2[5]], {"inclusion": pop("leafHash")}),
+            ("path hash without its prefix", [T2[5]], {"inclusion": put(auditPath=["ab" * 32])}),
+            ("string tree head", [T2[5]], {"inclusion": put(signedTreeHead="FAKE")}),
+            ("tree head without signedBy", [T2[5]], {"inclusion": inside(head, pop("signedBy"))}),
+            ("another index", [T2[5]], {"inclusion": put(logIndex=2)}),
+            ("tree head that does not cover the index", [T2[5]],
+             {"inclusion": inside(head, put(treeSize=3))}),
+            ("another root at the same size", [T2[5]],
+             {"inclusion": inside(head, put(rootHash="SHA256:" + "ab" * 32))}),
+            ("a later tree head", [],
+             {"inclusion": inside(head, put(treeSize=9, rootHash="SHA256:" + "ab" * 32))}),
+        ])
+
+    def test_consistency_proof_probes(self):
+        old, new = "fromSignedTreeHead", "toSignedTreeHead"
+        nested = {"proof": {"size1": 4, "size2": 8, "hashes": ["cd" * 32]}, "treeSize": 8}
+        self.probes([
+            ("nested form with bare hexadecimal hashes", [T2[6]], {"consistency": json.dumps(nested)}),
+            ("HTML body", [T2[6]], {"consistency": "<html></html>"}),
+            ("no fromSignedTreeHead", [T2[6]], {"consistency": pop(old)}),
+            ("path hash without its prefix", [T2[6]], {"consistency": put(consistencyPath=["ab" * 32])}),
+            ("tree head without signature", [T2[6]], {"consistency": inside(new, pop("signature"))}),
+            ("another fromSize", [T2[6]], {"consistency": put(fromSize=5)}),
+            ("another toSize", [T2[6]], {"consistency": put(toSize=9)}),
+            ("tree head of another size", [T2[6]], {"consistency": inside(old, put(treeSize=5))}),
+            ("another root than the tree head", [T2[6]],
+             {"consistency": inside(new, put(rootHash="SHA256:" + "ab" * 32))}),
         ])
 
     def test_revocation_probes(self):
@@ -4539,7 +4710,7 @@ class ReferenceAuthorityRunTest(unittest.TestCase):
     and fails, as the run docs/reference-implementation.md records them,
     instead of naming a conformance level."""
 
-    IDS = [f"T1.{n}" for n in range(1, 15)] + [f"T2.{n}" for n in range(1, 4)]
+    IDS = [f"T1.{n}" for n in range(1, 15)] + [f"T2.{n}" for n in range(1, 7)]
 
     @staticmethod
     def ranges(ids):
@@ -4917,6 +5088,9 @@ class SchemaCheckTest(unittest.TestCase):
         "#### 4.4.1 Two-authority proof (Level 3)": "trust-proof-v1",
         "#### 4.4.2 Issuer key set proof": "trust-proof-v1",
         "### 8.1 Trust Proof Revocation": "revocation-list-v1",
+        "### 5.4 Inclusion Proof": "inclusion-proof-v1",
+        "### 5.5 Consistency Proof": "consistency-proof-v1",
+        "### 5.6 Signed Tree Head": "signed-tree-head-v1",
     }
     REPLACEMENTS = (
         None, True, -1, 1.5, "x", [], {},
@@ -5068,11 +5242,14 @@ class SchemaCheckTest(unittest.TestCase):
         cases = []
         for heading, name in self.EXAMPLES.items():
             schema = self.schema(name)
+            # The proof schemas refer to the tree head schema by its $id; the
+            # scripts read them with it embedded, the validator resolves it.
             example = json.loads(validate_examples.extract_block(ROOT / "ATP-SPEC.md", heading))
             cases += [(name, schema, body) for body in self.edits(example)]
         run = subprocess.run(
             ["jq", "-c", "-L", str(CONFORMANCE),
-             'include "checks"; map(.schema as $s | .body | schema_ok($s; $s))'],
+             "--argjson", "head", json.dumps(self.schema("signed-tree-head-v1")),
+             'include "checks"; map((.schema | embed($head)) as $s | .body | schema_ok($s; $s))'],
             input=json.dumps([{"schema": schema, "body": body} for _, schema, body in cases]),
             capture_output=True,
             text=True,
@@ -5080,8 +5257,11 @@ class SchemaCheckTest(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 0, run.stderr)
         verdicts = json.loads(run.stdout)
+        registry = validate_examples.local_registry()
         expected = [
-            Draft202012Validator(schema, format_checker=DATE_TIME).is_valid(body)
+            Draft202012Validator(
+                schema, format_checker=DATE_TIME, registry=registry
+            ).is_valid(body)
             for _, schema, body in cases
         ]
         disagreements = [

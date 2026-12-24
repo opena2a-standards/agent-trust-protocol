@@ -33,7 +33,8 @@ MAX_TIME="${ATP_MAX_TIME:-30}"
   exit "$SETUP_ERROR"
 }
 MAX_BODY_BYTES=$((10#${ATP_MAX_BODY_BYTES:-1048576}))
-for schema in discovery-v1 trust-proof-v1 revocation-list-v1; do
+for schema in discovery-v1 trust-proof-v1 revocation-list-v1 signed-tree-head-v1 inclusion-proof-v1 \
+    consistency-proof-v1; do
   [ -r "$SCHEMAS_DIR/$schema.schema.json" ] || {
     echo "error: $SCHEMAS_DIR/$schema.schema.json not found; run the script from a checkout of the repository" >&2
     exit "$SETUP_ERROR"
@@ -42,6 +43,9 @@ done
 DISCOVERY_SCHEMA=$(cat "$SCHEMAS_DIR/discovery-v1.schema.json")
 PROOF_SCHEMA=$(cat "$SCHEMAS_DIR/trust-proof-v1.schema.json")
 REVOCATION_SCHEMA=$(cat "$SCHEMAS_DIR/revocation-list-v1.schema.json")
+TREE_HEAD_SCHEMA=$(cat "$SCHEMAS_DIR/signed-tree-head-v1.schema.json")
+INCLUSION_SCHEMA=$(cat "$SCHEMAS_DIR/inclusion-proof-v1.schema.json")
+CONSISTENCY_SCHEMA=$(cat "$SCHEMAS_DIR/consistency-proof-v1.schema.json")
 
 PASS=0
 FAIL=0
@@ -160,10 +164,43 @@ in_url() {
   jq -rn --arg value "$1" '$value | @uri | gsub("%3A"; ":") | gsub("%40"; "@")'
 }
 
+# endpoint_path NAME DISCOVERY ENDPOINT [DEFAULT]: set NAME to the path the
+# discovery document DISCOVERY declares as endpoints.ENDPOINT, or to DEFAULT when
+# it declares none. Fail, with NAME empty and a reason as the next test_case's
+# detail, when there is neither, and when the value is not a path a request can
+# carry. The path is appended to the authority URL, so it must start with /: a
+# value such as "@other.example/..." would send the request to another host. A
+# "#" would end the path and drop a query appended to it, and curl rejects a URL
+# that holds whitespace or a control character.
+BREAKS_URL='[#[:space:][:cntrl:]]'
+endpoint_path() {
+  local declared
+  declared=$(field "$2" ".endpoints.$3")
+  declared=${declared:-${4:-}}
+  printf -v "$1" '%s' ""
+  if [ -z "$declared" ]; then
+    unmet "discovery has no endpoints.$3"
+  elif [ "${declared:0:1}" != "/" ]; then
+    unmet "endpoints.$3 does not start with /"
+  elif [[ "$declared" =~ $BREAKS_URL ]]; then
+    unmet "endpoints.$3 holds #, whitespace or a control character"
+  else
+    printf -v "$1" '%s' "$declared"
+  fi
+}
+
+# with_query URL QUERY: print URL with QUERY appended, after "&" when URL has a
+# query. curl -G would append it, but it also removes dot segments, whatever
+# --path-as-is says.
+with_query() {
+  case "$1" in *\?*) printf '%s&%s' "$1" "$2" ;; *) printf '%s?%s' "$1" "$2" ;; esac
+}
+
 # check BODY FILTER [jq options]: pass when BODY is one JSON value and every
 # condition in the object FILTER maps it to is true; otherwise DETAIL says what
 # is not met. FILTER may use the definitions in checks.jq and the schemas as
-# $discovery_schema, $proof_schema and $revocation_schema.
+# $discovery_schema, $proof_schema, $revocation_schema, $tree_head_schema,
+# $inclusion_schema and $consistency_schema.
 check() {
   local body="$1" filter="$2" outcome
   shift 2
@@ -171,6 +208,9 @@ check() {
     --argjson discovery_schema "$DISCOVERY_SCHEMA" \
     --argjson proof_schema "$PROOF_SCHEMA" \
     --argjson revocation_schema "$REVOCATION_SCHEMA" \
+    --argjson tree_head_schema "$TREE_HEAD_SCHEMA" \
+    --argjson inclusion_schema "$INCLUSION_SCHEMA" \
+    --argjson consistency_schema "$CONSISTENCY_SCHEMA" \
     "$@" "include \"checks\"; report($filter)" 2> /dev/null) || outcome="body is not JSON"
   DETAIL="$outcome"
   [ -z "$outcome" ]

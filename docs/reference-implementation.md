@@ -33,7 +33,7 @@ Returns a hybrid Ed25519 plus ML-DSA-65 signed trust proof:
 
 ## Conformance run
 
-`conformance/level2.sh`, which runs `conformance/level1.sh` first, run against the reference authority on 2026-10-21 at 07:21 UTC:
+`conformance/level2.sh`, which runs `conformance/level1.sh` first, run against the reference authority on 2026-12-24 at 16:43 UTC:
 
 ```bash
 ./conformance/level2.sh https://api.oa2a.org
@@ -59,15 +59,20 @@ FAIL: Verification result is valid=true (no JSON body)
 === Results: 6 passed, 8 failed ===
 
 === Level 2: Auditable Trust ===
-FAIL: Transparency log endpoint returns data (no JSON body)
-FAIL: Log entries have structure (no JSON body)
+PASS: Transparency log endpoint returns data
+PASS: Log entries have structure
 FAIL: Revocations endpoint returns data (not met: nextSince, body matches schemas/revocation-list-v1.schema.json)
+FAIL: Signed tree head matches its schema (discovery has no endpoints.transparencySth)
+FAIL: Inclusion proof matches its schema and the tree head (no signed tree head to ask for a proof against)
+FAIL: Consistency proof matches its schema and the tree head (no signed tree head to ask for a proof against)
 
-=== Level 2 Results: 0 passed, 3 failed ===
+=== Level 2 Results: 2 passed, 4 failed ===
 ```
 
-It passed 6 of the 17 tests and exited 11, the number of failed tests. The authority's discovery document declares `conformanceLevel` 1. The answers behind the failures, requested the same day:
+It passed 8 of the 20 tests and exited 12, the number of failed tests. The authority's discovery document declares `conformanceLevel` 1. The answers behind the failures, requested the same day:
 
 - T1.7 to T1.14: the discovery document's `authorityDid` is `did:atp:authority:opena2a.org`, and `GET /api/v1/trust/proof?did=did:atp:authority:opena2a.org` answers HTTP 400 with `{"error":"invalid DID: must start with did:opena2a:"}`, so the script fetches no trust proof, and the tests that check one fail.
-- T2.1 and T2.2: the script requests the log at `/api/v1/transparency/trust-proofs`, which answers HTTP 404. The discovery document lists the log as `endpoints.transparencyLog`, `/api/v1/registry/transparency/trust-proofs`, which answered with log entries.
 - T2.3: `GET /api/v1/trust/revocations?since=2026-01-01T00:00:00Z` answers `{"revocations":[]}`, which has no `nextSince`.
+- T2.4: the discovery document lists the tree head as `endpoints.transparencySTH`, not `transparencySth`, the name Section 7.1 gives. The answer at that path, `/api/v1/registry/transparency/merkle/sth`, has no `signedBy`, has an `algorithm` member, and writes `rootHash` without `SHA256:` and `signature` in hexadecimal, so it does not match `schemas/signed-tree-head-v1.schema.json`.
+- T2.5: the script has no tree head to ask for a proof against. The answer at `endpoints.transparencyProof`, `/api/v1/registry/transparency/log/{index}/proof`, has `logIndex`, `treeSize`, `rootHash` and `proofHashes`, not the `leafHash`, `auditPath` and `signedTreeHead` of Section 5.4.
+- T2.6: as for T2.5. The answer at `endpoints.transparencyConsistency`, `/api/v1/registry/transparency/merkle/proof/consistency`, has `proof` (`size1`, `size2` and `hashes`), `rootHash` and `treeSize`, not the five members of Section 5.5.

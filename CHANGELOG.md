@@ -427,6 +427,20 @@ Versions follow the OpenA2A spec-family ladder `MAJOR.MINOR.PATCH-{draft|rcN|fin
 
 ### Fixed
 
+- `conformance/level2.sh` requested the transparency log at `/api/v1/transparency/trust-proofs`
+  whatever the discovery document declared, so an authority that serves its log at another
+  path failed T2.1 and T2.2. It now reads the path from `endpoints.transparencyLog`, and
+  three new tests request the signed tree head (T2.4, `endpoints.transparencySth`), the
+  inclusion proof of a logged entry (T2.5, `endpoints.transparencyProof`) and the consistency
+  proof from half the tree to that tree head (T2.6, `endpoints.transparencyConsistency`) and
+  validate each against its file in `schemas/`. T2.5 and T2.6 also compare the index, the
+  sizes and the root with what was requested and with the tree head. `endpoint_path` in
+  `conformance/lib.sh` reads the paths, for `endpoints.trustProof` in T1.7 too, whose
+  behaviour is unchanged. `scripts/fixture_authority.py` serves the three forms from the
+  Section 5.4 and 5.5 examples, and `scripts/test_checks.py` covers an authority with its
+  routes elsewhere, each endpoint absent or not a path, and altered tree heads and proofs.
+  `docs/reference-implementation.md` records a run of 2026-12-24 against the reference
+  authority: 8 of the 20 tests pass, T2.1 and T2.2 among them.
 - `clients/python` and `clients/typescript`: `AtpClient.verify` verifies a proof the reference
   authority serves from the discovery document it serves. That authority publishes its keys
   as `publicKey` and `pqcPublicKey` in base64, in one `publicKeys` entry with `status`
