@@ -4,15 +4,15 @@ specification claim, revocation schema, Sigstore co-signature, two-authority
 proof (with its Ed25519 verification), threat model, discovery transport and
 maximum age, identifier comparison, issuer key set, issuer key set proof (with
 the Section 4.4 count), signed timestamp, ATX status, fixture coverage, A2A
-agent card path, Verifiable Credential form and DID syntax checks in
-validate_examples.py, check_guides.py, the conformance scripts (run against
-fixture_authority.py; needs bash, curl and jq), the error fixture_authority.py
-stops with when it cannot read an example it serves or listen on its port, the
-revocation page it serves for a cursor (with nextSince, also when the page has
-no entries) and its answer to the Section 7.2 batch body, the registry
-generation and --check mode of gen_registries.py, and the test-suite and
-package sentences of the .pre-push-review-not-required marker. Run: python3
-scripts/test_checks.py
+agent card path, Verifiable Credential form, capability wording and DID syntax
+checks in validate_examples.py, check_guides.py, the conformance scripts (run
+against fixture_authority.py; needs bash, curl and jq), the error
+fixture_authority.py stops with when it cannot read an example it serves or
+listen on its port, the revocation page it serves for a cursor (with nextSince,
+also when the page has no entries) and its answer to the Section 7.2 batch
+body, the registry generation and --check mode of gen_registries.py, and the
+test-suite and package sentences of the .pre-push-review-not-required marker.
+Run: python3 scripts/test_checks.py
 """
 import ast
 import base64
@@ -2538,6 +2538,129 @@ class SpecLinkTest(unittest.TestCase):
                 )
                 self.assertEqual(links[1], f"links OK       {self.LINKS}", links)
                 self.assertEqual([line for line in failed if line.startswith("links ")], [], lines)
+
+
+class CapabilityWordingTest(unittest.TestCase):
+    """Section 4.6: capabilities are what the agent's build is attested to be
+    able to perform, so no prose sentence of ATP-SPEC.md, README.md or
+    docs/*.md says an agent is authorized to perform or do something."""
+
+    WORDING = "ATP-SPEC.md, README.md and docs/*.md vs Section 4.6 capabilities"
+    # The sentences the three documents held before they said "attested".
+    TABLE_ROW = "| capabilities | ATX v1.1 | Declared capability set the agent is authorized to perform. |"
+    WHY_ATX = "ATX answers what the agent is authorized to do, and what its provenance is."
+
+    def errors(self, text, name="README.md"):
+        return validate_examples.capability_wording_errors(name, text)
+
+    def run_main(self, damage):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("README.md", "ATP-SPEC.md"):
+                shutil.copy(ROOT / name, root / name)
+            for directory in ("schemas", "registries", "examples", "docs"):
+                shutil.copytree(ROOT / directory, root / directory)
+            damage(root)
+            out = io.StringIO()
+            with mock.patch.object(validate_examples, "ROOT", root), contextlib.redirect_stdout(out):
+                code = validate_examples.main()
+        lines = out.getvalue().splitlines()
+        return code, lines, [line for line in lines if "FAIL" in line or "INVALID" in line]
+
+    def test_repository_documents_pass(self):
+        code, lines, failed = self.run_main(lambda root: None)
+        self.assertEqual((code, failed), (0, []), lines)
+        self.assertIn(f"wording OK     {self.WORDING}", lines)
+
+    def test_main_fails_on_the_old_wording_in_each_place(self):
+        for name in ("ATP-SPEC.md", "README.md", "docs/use-cases.md", "docs/interoperability.md"):
+            for old in (self.TABLE_ROW, self.WHY_ATX):
+
+                def damage(root, name=name, old=old):
+                    path = root / name
+                    path.write_text(
+                        path.read_text(encoding="utf-8") + f"\n{old}\n", encoding="utf-8"
+                    )
+
+                with self.subTest(name=name, old=old):
+                    line = len((ROOT / name).read_text(encoding="utf-8").splitlines()) + 2
+                    code, lines, failed = self.run_main(damage)
+                    self.assertEqual((code, failed), (1, [f"wording FAIL   {self.WORDING}"]), lines)
+                    found = lines[lines.index(failed[0]) + 1]
+                    self.assertTrue(found.startswith(f"    {name}:{line}: "), found)
+                    self.assertEqual(lines[-1], "1 failure(s)")
+
+    def test_sentence_wrapped_across_lines_fails_at_its_first_line(self):
+        errors = self.errors("Intro.\n\nFirst one. The operations an agent is\nauthorized to perform.\n")
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("README.md:3:"), errors[0])
+
+    def test_other_forms_of_the_wording_fail(self):
+        for text in (
+            "Agents are authorized to perform their capabilities.",
+            "The agent's build is authorised to do this.",
+            "An agent's capabilities are what it is authorized to do.",
+            "The Agent Trust Protocol lists what an agent is authorized to do.",
+        ):
+            with self.subTest(text):
+                self.assertEqual(len(self.errors(text)), 1)
+
+    def test_attested_wording_another_subject_and_code_pass(self):
+        for text in (
+            "The operations the agent's build is attested to be able to perform.",
+            "Whether the agent may perform an operation is the decision of the policy.",
+            "An operator is authorized to perform a key rotation.",
+            "The Agent Trust Protocol says what an authority is authorized to do.",
+            "Name the agent. An operator is authorized to do this.",
+            "```text\nthe agent is authorized to do this\n```",
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.errors(text), [])
+
+    def test_docs_file_that_cannot_be_read_is_not_compared(self):
+        def not_utf8(root):
+            (root / "docs" / "zz.md").write_bytes(b"\xe9\n")
+
+        def broken_link(root):
+            (root / "docs" / "zz.md").symlink_to("missing.md")
+
+        for damage, reason in (
+            (not_utf8, "not UTF-8: "),
+            (broken_link, "cannot be read: No such file or directory"),
+        ):
+            with self.subTest(reason):
+                _, lines, _ = self.run_main(damage)
+                wording = [line for line in lines if line.startswith("wording ")]
+                self.assertEqual(len(wording), 2, lines)
+                self.assertTrue(
+                    wording[0].startswith(f"wording SKIP   docs/zz.md: not compared, {reason}"),
+                    wording,
+                )
+                self.assertEqual(wording[1], f"wording OK     {self.WORDING}")
+
+
+class CredentialMappingGuideTest(unittest.TestCase):
+    """docs/interoperability.md names the two Verifiable Credential mappings of
+    an ATX credential, and the README's ATX table links to it."""
+
+    HEADING = "## Two Verifiable Credential mappings"
+
+    def test_readme_links_the_section_beside_the_atx_table(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        guide = (ROOT / "docs" / "interoperability.md").read_text(encoding="utf-8")
+        schema = readme.split("\n### Schema\n", 1)[1].split("\n### ", 1)[0]
+        link = re.search(r"\(docs/interoperability\.md#([^)]+)\)", schema)
+        self.assertIsNotNone(link)
+        self.assertIn(link.group(1), validate_examples.heading_anchors(guide))
+
+    def test_section_names_both_types_and_who_decides(self):
+        guide = (ROOT / "docs" / "interoperability.md").read_text(encoding="utf-8")
+        section = guide.split(f"\n{self.HEADING}\n", 1)[1].split("\n## ", 1)[0]
+        vc = json.loads((ROOT / "examples" / "atx-vc-example.json").read_text(encoding="utf-8"))
+        self.assertIn(f"`{vc['type'][1]}`", section)
+        self.assertIn("`AgentTrustCredential`", section)
+        self.assertIn("(../ATP-SPEC.md#verifiable-credential-form)", section)
+        self.assertIn("Neither mapping makes a permission decision.", section)
 
 
 KEY_SET_HEADING = "#### 7.1.1 Issuer key set"
