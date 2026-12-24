@@ -79,7 +79,7 @@ The mapped form is not secured by a Verifiable Credentials securing mechanism. I
 
 ## Reference Implementation
 
-The OpenA2A Registry runs the reference trust authority, live at `api.oa2a.org`. Its source code is not public, and [ATP-SPEC Appendix A](ATP-SPEC.md#appendix-a-reference-implementation) maps each component to the public endpoint that demonstrates it. Run against it, the conformance scripts pass the discovery and DID resolution tests (T1.1 to T1.6) and fail the trust proof, verification, transparency log and revocation tests (T1.7 to T1.14 and T2.1 to T2.3); its discovery document declares conformance level 1. [docs/reference-implementation.md](docs/reference-implementation.md#conformance-run) records the run and the answers behind each failure.
+The OpenA2A Registry runs the reference trust authority, live at `api.oa2a.org`. Its source code is not public, and [ATP-SPEC Appendix A](ATP-SPEC.md#appendix-a-reference-implementation) maps each component to the public endpoint that demonstrates it. Run against it, the conformance scripts pass the discovery, DID resolution and transparency log listing tests (T1.1 to T1.6 and T2.1 to T2.2) and fail the trust proof, verification, revocation, tree head and log proof tests (T1.7 to T1.14 and T2.3 to T2.6); its discovery document declares conformance level 1. [docs/reference-implementation.md](docs/reference-implementation.md#conformance-run) records the run and the answers behind each failure.
 
 ```bash
 curl "https://api.oa2a.org/api/v1/trust/proof?did=did:opena2a:mcp_server:@modelcontextprotocol/server-filesystem"

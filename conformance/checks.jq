@@ -84,6 +84,21 @@ def members_ok($root; $names):
       .[$name] = ($body | type == "object" and has($name)
         and (.[$name] | schema_ok($root.properties[$name]; $root))));
 
+# The conditions a body that has to match the whole schema $s, the file
+# schemas/$name.schema.json, meets: one for each required member, then one for
+# the body.
+def body_ok($s; $name):
+  members_ok($s; $s.required)
+  + {"body matches schemas/\($name).schema.json": schema_ok($s; $s)};
+
+# The input schema with the schema $s in place of each member schema that is a
+# $ref to its $id. schema_ok follows only a $ref within one schema document.
+def embed($s):
+  .properties |= map_values(if .["$ref"] == $s["$id"] then $s else . end);
+
+# f, or false when the input does not have the shape f reads.
+def holds(f): try f catch false;
+
 # The outcome of one test, read from the slurped response body: "" when every
 # condition f yields (an object of condition -> boolean) is true, otherwise
 # what is not met.

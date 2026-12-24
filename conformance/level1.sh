@@ -51,25 +51,13 @@ test_case "DID Document has @context" "$?"
 check "$DID_DOC" '{"verificationMethod is a non-empty array": (type == "object" and (.verificationMethod | type == "array" and length > 0))}'
 test_case "DID Document has verificationMethod" "$?"
 
-# T1.7: Trust proof endpoint returns a proof for the authority DID. A declared
-# endpoints.trustProof is appended to the authority URL, so it must be a path:
-# a value such as "@other.example/..." would send the request to another host.
-# A "#" would end the path and drop the did parameter, and curl rejects a URL
-# that holds whitespace or a control character. The did parameter is appended
-# here, after "&" when the endpoint has a query: curl -G would add it, but it
-# also removes dot segments, whatever --path-as-is says.
-PROOF_ENDPOINT=$(field "$DISCOVERY" '.endpoints.trustProof')
-PROOF_URL="$BASE_URL${PROOF_ENDPOINT:-/api/v1/trust/proof}"
-case "$PROOF_URL" in *\?*) PROOF_URL+="&" ;; *) PROOF_URL+="?" ;; esac
-BREAKS_URL='[#[:space:][:cntrl:]]'
+# T1.7: Trust proof endpoint returns a proof for the authority DID, requested at
+# the path the discovery document declares as endpoints.trustProof.
 if [ -z "$AUTHORITY_DID" ]; then
   unmet "discovery has no authorityDid"
-elif [ -n "$PROOF_ENDPOINT" ] && [ "${PROOF_ENDPOINT:0:1}" != "/" ]; then
-  unmet "endpoints.trustProof does not start with /"
-elif [[ "$PROOF_ENDPOINT" =~ $BREAKS_URL ]]; then
-  unmet "endpoints.trustProof holds #, whitespace or a control character"
 else
-  fetch PROOF "${PROOF_URL}did=$DID_IN_URL" &&
+  endpoint_path PROOF_PATH "$DISCOVERY" trustProof /api/v1/trust/proof &&
+    fetch PROOF "$(with_query "$BASE_URL$PROOF_PATH" "did=$DID_IN_URL")" &&
     check "$PROOF" '{"body is a JSON object": (type == "object"), "did is the authority DID": (type == "object" and .did == $did)}' \
       --arg did "$AUTHORITY_DID"
 fi
