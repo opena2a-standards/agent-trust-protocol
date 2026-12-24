@@ -5530,6 +5530,147 @@ class GuideBlocksTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("YYYY-MM-DD", body)
 
+    # The Quick Start cases that answer the proof request without a proof.
+    QUICK_START_WITHOUT_PROOF = [
+        "readme quick start: a deactivated agent (HTTP 410) leaves no proof to verify",
+        "readme quick start: an unknown agent (HTTP 404) leaves no proof to verify",
+        "readme quick start: an answer whose proof is null leaves no proof to verify",
+        "readme quick start: an answer whose proof is empty leaves no proof to verify",
+        "readme quick start: an answer without proof leaves no proof to verify",
+    ]
+    QUICK_START_FETCH = (
+        'curl -fsS "https://api.oa2a.org/api/v1/trust/proof?did=did:opena2a:mcp_server:'
+        '@modelcontextprotocol/server-filesystem" \\\n'
+        "  | jq -e '.proof | objects | select(length > 0)' > proof.json \\\n"
+        "  && curl -fsS -X POST https://api.oa2a.org/api/v1/trust/verify \\\n"
+        '    -H "Content-Type: application/json" \\\n'
+        "    -d @proof.json\n"
+    )
+
+    def test_readme_text_is_the_quick_start_section(self):
+        section = self.texts["readme"]
+        self.assertTrue(section.startswith("## Quick Start\n"), section[:40])
+        self.assertEqual(section.count("\n## "), 0)
+        self.assertEqual(check_guides.readme_quick_start("# No quick start\n"), "")
+        self.assertEqual(
+            check_guides.readme_quick_start("# T\n\n## Quick Start\n\na\n\n### b\n\n## Next\n\nc\n"),
+            "## Quick Start\n\na\n\n### b\n\n",
+        )
+        refs = check_guides.Blocks(self.texts).all_refs()
+        self.assertEqual({ref for ref in refs if ref[0] == "readme"}, {check_guides.QUICK_START})
+
+    def test_quick_start_piping_any_answer_into_proof_json_fails(self):
+        """The Quick Start as it was: with HTTP 410 for a deactivated agent it
+        wrote null to proof.json and sent that to the verify endpoint."""
+        was = (
+            'curl "https://api.oa2a.org/api/v1/trust/proof?did=did:opena2a:mcp_server:'
+            '@modelcontextprotocol/server-filesystem" \\\n'
+            "  | jq '.proof' > proof.json\n\n"
+            "curl -X POST https://api.oa2a.org/api/v1/trust/verify \\\n"
+            '  -H "Content-Type: application/json" \\\n'
+            "  -d @proof.json\n"
+        )
+        texts = self.edited("readme", self.QUICK_START_FETCH, was)
+        errors = check_guides.run(texts, select=lambda case: case.block == check_guides.QUICK_START)
+        self.assertEqual(len(errors), len(self.QUICK_START_WITHOUT_PROOF), errors)
+        deactivated = next(error for error in errors if "(HTTP 410)" in error.splitlines()[0])
+        self.assertIn("left 'null' in proof.json, expected no value", deactivated)
+        self.assertIn("'POST https://api.oa2a.org/api/v1/trust/verify'", deactivated)
+        self.assertEqual(
+            self.failing_cases(texts, check_guides.QUICK_START), self.QUICK_START_WITHOUT_PROOF
+        )
+
+    def test_quick_start_not_failing_on_an_http_error_status_fails(self):
+        """Without -f the error body reaches jq and curl names no status."""
+        texts = self.edited("readme", 'curl -fsS "https://api.oa2a.org/api/v1/trust/proof',
+                            'curl -sS "https://api.oa2a.org/api/v1/trust/proof')
+        self.assertEqual(
+            self.failing_cases(texts, check_guides.QUICK_START), self.QUICK_START_WITHOUT_PROOF[:2]
+        )
+
+    def test_quick_start_writing_whatever_is_under_proof_fails(self):
+        texts = self.edited("readme", "jq -e '.proof | objects | select(length > 0)'", "jq '.proof'")
+        self.assertEqual(
+            self.failing_cases(texts, check_guides.QUICK_START), self.QUICK_START_WITHOUT_PROOF
+        )
+
+    def test_quick_start_accepting_an_empty_proof_fails(self):
+        texts = self.edited("readme", "jq -e '.proof | objects | select(length > 0)'",
+                            "jq -e '.proof | objects'")
+        self.assertEqual(
+            self.failing_cases(texts, check_guides.QUICK_START), self.QUICK_START_WITHOUT_PROOF[3:4]
+        )
+
+    def test_quick_start_verifying_without_a_proof_fails(self):
+        texts = self.edited("readme", "> proof.json \\\n  && curl -fsS -X POST",
+                            "> proof.json\ncurl -fsS -X POST")
+        self.assertEqual(
+            self.failing_cases(texts, check_guides.QUICK_START), self.QUICK_START_WITHOUT_PROOF
+        )
+
+    def test_quick_start_reading_the_top_level_fails(self):
+        texts = self.edited("readme", "jq -e '.proof | objects | select(length > 0)'",
+                            "jq -e 'objects | select(length > 0)'")
+        failing = self.failing_cases(texts, check_guides.QUICK_START)
+        self.assertIn("readme quick start: the proof is written to proof.json and verified", failing)
+
+    def test_stub_answers_a_deactivated_agent_with_http_410(self):
+        url = check_guides.PROOF_URL + "?did=" + check_guides.FS
+        scenario = {"deactivated": [check_guides.FS], "proofs": {check_guides.FS: check_guides.proof()}}
+        status, body = check_guides.answer(scenario, "GET", url, "")
+        self.assertEqual(status, 410)
+        self.assertNotIn("proof", json.loads(body))
+        other = check_guides.PROOF_URL + "?did=" + check_guides.GH
+        self.assertEqual(check_guides.answer(scenario, "GET", other, "")[0], 404)
+
+    def test_stub_serves_a_scenario_proof_body_as_it_is(self):
+        url = check_guides.PROOF_URL + "?did=" + check_guides.FS
+        for served in ({"algorithm": "ed25519", "proof": None}, {"proof": {}}, {}):
+            with self.subTest(served=served):
+                status, body = check_guides.answer(
+                    {"proofBodies": {check_guides.FS: served}}, "GET", url, ""
+                )
+                self.assertEqual((status, json.loads(body)), (200, served))
+
+    def test_stub_serves_a_discovery_document_only_when_the_scenario_has_one(self):
+        url = check_guides.DISCOVERY_URL
+        document = check_guides.QUICK_START_DISCOVERY_DOCUMENT
+        status, body = check_guides.answer({"discovery": document}, "GET", url, "")
+        self.assertEqual((status, json.loads(body)), (200, document))
+        self.assertEqual(check_guides.answer({}, "GET", url, "")[0], 404)
+
+    def test_curl_stub_prints_an_http_error_under_s_only_with_show_error(self):
+        """curl -fs fails on HTTP 410 without a word; -fsS names the status."""
+        with tempfile.TemporaryDirectory() as tmp:
+            scenario = Path(tmp) / ".scenario.json"
+            scenario.write_text(json.dumps({"deactivated": [check_guides.FS]}), encoding="utf-8")
+            url = check_guides.PROOF_URL + "?did=" + check_guides.FS
+            for options, printed in ((["-fs"], ""), (["-fsS"], "410"), (["-f", "-s", "--show-error"], "410")):
+                with self.subTest(options=options):
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.dict(os.environ, {check_guides.SCENARIO_ENV: str(scenario)}), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        code = check_guides.curl_main([*options, url])
+                    self.assertEqual((code, out.getvalue()), (22, ""))
+                    self.assertEqual(printed in err.getvalue(), True)
+                    self.assertEqual(bool(err.getvalue()), bool(printed))
+
+    def test_left_errors_tell_a_proof_from_null_and_from_no_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proof.json"
+            self.assertEqual(check_guides.left_errors(path, None), [])
+            self.assertEqual(len(check_guides.left_errors(path, {"did": "x"})), 1)
+            path.write_text("\n", encoding="utf-8")
+            self.assertEqual(check_guides.left_errors(path, None), [])
+            path.write_text("null\n", encoding="utf-8")
+            self.assertEqual(
+                check_guides.left_errors(path, None), ["left 'null' in proof.json, expected no value"]
+            )
+            self.assertEqual(len(check_guides.left_errors(path, {"did": "x"})), 1)
+            path.write_text('{\n  "did": "x"\n}\n', encoding="utf-8")
+            self.assertEqual(check_guides.left_errors(path, {"did": "x"}), [])
+            self.assertEqual(len(check_guides.left_errors(path, None)), 1)
+
 
 # The marker test derives the unit test suites and packages from the tree: a
 # unit test suite is a test*.py module (unittest's default discovery pattern)

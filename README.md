@@ -11,18 +11,21 @@ ATP enables any party to answer "Should I trust this agent?" with a cryptographi
 Start with [ATP-SPEC.md Section 4](ATP-SPEC.md#4-trust-proofs), which defines the trust proof these requests fetch and verify against the reference authority:
 
 ```bash
-# Query an agent's trust proof (returns hybrid Ed25519 + ML-DSA-65 signed proof)
-curl "https://api.oa2a.org/api/v1/trust/proof?did=did:opena2a:mcp_server:@modelcontextprotocol/server-filesystem" \
-  | jq '.proof' > proof.json
-
-# Verify the proof against the issuer (returns {"valid":true,...})
-curl -X POST https://api.oa2a.org/api/v1/trust/verify \
-  -H "Content-Type: application/json" \
-  -d @proof.json
+# Query an agent's trust proof (returns hybrid Ed25519 + ML-DSA-65 signed proof), keep the
+# object under "proof" in proof.json, and verify it against the issuer (returns {"valid":true,...}).
+# curl -f fails on an HTTP error status and jq -e on an answer without a proof object,
+# and the proof is sent to the verify endpoint only when both succeed.
+curl -fsS "https://api.oa2a.org/api/v1/trust/proof?did=did:opena2a:mcp_server:@modelcontextprotocol/server-filesystem" \
+  | jq -e '.proof | objects | select(length > 0)' > proof.json \
+  && curl -fsS -X POST https://api.oa2a.org/api/v1/trust/verify \
+    -H "Content-Type: application/json" \
+    -d @proof.json
 
 # Discover the trust authority (/.well-known/opena2a is a legacy alias for the same document)
 curl https://api.oa2a.org/.well-known/atp
 ```
+
+The first command stops before the verify request, and leaves `proof.json` empty, when the authority answers the proof request with an HTTP error status (`curl` prints it: 410 for an agent the authority has deactivated, 404 for one it does not list) or with a body that holds no proof object. The DID in the request is a sample; when the authority no longer answers it with a proof, put the DID of an agent it lists in its place.
 
 ## Who this is for
 
