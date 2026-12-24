@@ -179,6 +179,6 @@ Why you can check this yourself: [`ATP-SPEC.md`](../ATP-SPEC.md); [atp-conforman
 
 ## Why ATX
 
-DIDs answer who an agent is. ATX answers what the agent is authorized to do, what its provenance is, what its observed behavior looks like, and what scanners have verified it. The W3C Verifiable Credentials Data Model 2.0 supports the issuer, subject, and claims pattern. ATX uses that pattern with agent-specific claims tuned for short TTLs, behavioral attestation, and continuous re-verification.
+DIDs answer who an agent is. ATX answers what the agent is attested to be able to do, what its provenance is, what its observed behavior looks like, and what scanners have verified it. The W3C Verifiable Credentials Data Model 2.0 supports the issuer, subject, and claims pattern. ATX uses that pattern with agent-specific claims tuned for short TTLs, behavioral attestation, and continuous re-verification.
 
 ATX is the credential primitive the agent internet needs. ATP is the protocol that defines it.
