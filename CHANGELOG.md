@@ -8,6 +8,13 @@ Versions follow the OpenA2A spec-family ladder `MAJOR.MINOR.PATCH-{draft|rcN|fin
 
 ### Added
 
+- `docs/interoperability.md`: "Two Verifiable Credential mappings" names the form of Section
+  4.6 (`AtxCredential`) and the export of the ATX conformance suite (`AgentTrustCredential`),
+  and says what each is, who it is for and where it is defined. Neither makes a permission
+  decision: the policy of the broker or relying party does. The README links it below the ATX
+  table. `scripts/validate_examples.py` fails when a prose sentence of ATP-SPEC.md, README.md
+  or `docs/*.md` says an agent "is authorized to" perform or do something, the wording Section
+  4.6 replaced. `scripts/test_checks.py` covers the check, the section and the link.
 - Section 10.4: version and suite agility. ATP defines no version or suite negotiation:
   versions and suites are declared (the discovery document's `version`; a credential's
   `atcVersion` inside the signed bytes and its `signatures[].algorithm`), a verifier that

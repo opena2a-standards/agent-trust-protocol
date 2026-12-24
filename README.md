@@ -63,6 +63,8 @@ The Agent Trust eXtension (ATX) is the credential format defined by ATP for AI a
 
 `declaredPurpose` is an identity and attestation claim, never an authorization input.
 
+An ATX credential has two Verifiable Credential mappings, and neither makes a permission decision. [Two Verifiable Credential mappings](docs/interoperability.md#two-verifiable-credential-mappings) says what each is, who it is for and where it is defined.
+
 The ATX v1.1 fields are signed inside the ATX credential's `JCS(TBS)`, never in the trust proof's canonical string (ATP-SPEC.md Section 4.3). A trust proof and an ATX credential are two signed artifacts with two canonical forms; see ATP-SPEC.md Section 4.6.
 
 ### Verifiable Credential form
@@ -93,7 +95,7 @@ This hybrid proof carries both an Ed25519 signature for fast local verification 
 
 - [ATP-SPEC.md](ATP-SPEC.md): the protocol specification
 - [docs/use-cases.md](docs/use-cases.md): who reads the specification, five use cases, what works today and where each stops, and why ATX
-- [docs/interoperability.md](docs/interoperability.md): the standards ATP is designed to complement
+- [docs/interoperability.md](docs/interoperability.md): the standards ATP is designed to complement, and the two Verifiable Credential mappings of an ATX credential
 - [docs/reference-implementation.md](docs/reference-implementation.md): a recorded reference authority response and conformance run
 - [conformance/README.md](conformance/README.md): the live-endpoint conformance scripts
 - [CHANGELOG.md](CHANGELOG.md): changes to the specification

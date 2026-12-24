@@ -212,6 +212,16 @@ same status, the example file carries every ATX v1.1 field, the trust-proof
 schema describes an ATX v1.1 member as ATX v1.1, and none of the three labels
 a v1.1 field "Proposed" (the status Section 4.6 retired).
 
+Capabilities are what the agent's build is attested to be able to perform, not
+a grant of permission (Section 4.6), and the relying party's policy makes the
+decision. So no prose sentence of ATP-SPEC.md, README.md or docs/*.md says that
+an agent "is authorized to" perform or do something: a sentence fails when it
+names an agent and "is authorized to perform" or "is authorized to do" follows,
+with "are" for "is" and "authorised" for "authorized" read the same way. The
+"Agent" of a protocol's name, such as Agent Trust Protocol, is not an agent. A
+table row is prose; lines in code blocks are not read. A docs/*.md file this
+check cannot read is named as not compared and does not fail it.
+
 Section 2.1 lists the requirements no fixture covers yet and says that list is
 authoritative: the suite's `notCovered` list can lag it. The suite's
 revocation-list-valid fixture carries a free-text `reason` from before the
@@ -1504,6 +1514,37 @@ def federation_claim_errors(text: str, name: str = "README.md") -> list[str]:
                 errors.append(
                     f"{name}:{lineno}: calls ATP decentralized without saying federation "
                     f"is {NOT_DEMONSTRATED}: {sentence.strip()!r}"
+                )
+    return errors
+
+
+# Section 4.6: capabilities are attested reach. An agent, by the word alone and
+# not as part of the name of a protocol, and the wording that reads as a grant.
+AGENT_WORD = re.compile(r"\b[Aa]gents?\b(?!\s+(?:Trust|Identity|Authorization)\b)")
+GRANT_WORDING = re.compile(
+    r"\b(?:is|are)\s+authori[sz]ed\s+to\s+(?:perform|do)\b", re.IGNORECASE
+)
+
+
+def capability_wording_errors(name: str, text: str) -> list[str]:
+    """Section 4.6: `capabilities` are the operations the agent's build is
+    attested to be able to perform, not a grant of permission, and the relying
+    party's policy makes the decision. A prose sentence in which "is
+    authorized to perform" or "is authorized to do" follows an agent
+    (AGENT_WORD, GRANT_WORDING) says the opposite. Code blocks are not
+    checked. Reported at the line the sentence starts on."""
+    code = {number for number, _, kind in markdown_lines(text) if kind != "prose"}
+    errors = []
+    for unit in readme_units(text):
+        if unit[0][0] in code:
+            continue
+        for lineno, sentence in unit_sentences(unit):
+            agent = AGENT_WORD.search(sentence)
+            if agent and GRANT_WORDING.search(sentence, agent.end()):
+                errors.append(
+                    f"{name}:{lineno}: says an agent is authorized to act; Section 4.6 "
+                    "capabilities are what its build is attested to be able to perform, and "
+                    f"the relying party's policy decides: {sentence.strip()!r}"
                 )
     return errors
 
@@ -2854,6 +2895,27 @@ def main() -> int:
         failures += 1
     else:
         print("links OK       docs/*.md links vs ATP-SPEC.md headings")
+
+    wording_errors = capability_wording_errors("ATP-SPEC.md", spec)
+    wording_errors += capability_wording_errors("README.md", readme)
+    for doc in spec_link_documents():
+        name = doc.relative_to(ROOT).as_posix()
+        try:
+            text = doc.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            print(f"wording SKIP   {name}: not compared, not UTF-8: {exc}")
+        except OSError as exc:
+            # A link whose target is not there: the error, not a path on disk.
+            print(f"wording SKIP   {name}: not compared, cannot be read: {exc.strerror}")
+        else:
+            wording_errors += capability_wording_errors(name, text)
+    if wording_errors:
+        print("wording FAIL   ATP-SPEC.md, README.md and docs/*.md vs Section 4.6 capabilities")
+        for err in wording_errors:
+            print(f"    {err}")
+        failures += 1
+    else:
+        print("wording OK     ATP-SPEC.md, README.md and docs/*.md vs Section 4.6 capabilities")
 
     for doc in ("README.md", "ATP-SPEC.md"):
         federation_errors = federation_claim_errors(documents[doc], doc)
