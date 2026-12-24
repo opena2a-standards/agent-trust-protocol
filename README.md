@@ -51,7 +51,8 @@ The Agent Trust eXtension (ATX) is the credential format defined by ATP for AI a
 | Field | Status | Description |
 |-------|--------|-------------|
 | did, trustLevel, trustScore, verdict, issuedAt, expiresAt, issuerDid, signatures | Shipped (Section 4.3 canonical string and its signatures) | Base trust proof. See examples/. |
-| capabilities | ATX v1.1 (signed in the ATX TBS, atx-spec Section 1.3a.2) | Declared capability set the agent is authorized to perform. |
+| version | ATX v1.1 (signed in the ATX TBS, atx-spec Section 1.3a.2) | The agent's own version, as atx-spec core.md Section 1.1 has it (for example `2.1.4`). It describes the subject. The credential's format version is `atcVersion` (Section 10.4), which this table does not list. |
+| capabilities | ATX v1.1 (signed in the ATX TBS, atx-spec Section 1.3a.2) | Declared capability set: the operations the agent's build is attested to be able to perform. It is not a grant of permission. Whether the agent may perform an operation is the decision of the relying party's policy, which can take the verified set as one input. |
 | buildAttestation | ATX v1.1 (signed in the ATX TBS, atx-spec Section 1.3a.2) | SLSA-compatible build provenance digest. |
 | behavioralProfile | ATX v1.1 (signed in the ATX TBS, atx-spec Section 1.3a.2) | Observed behavior baseline. Checksum and observation window. |
 | scanSummary | ATX v1.1 (signed in the ATX TBS, atx-spec Section 1.3a.2) | HackMyAgent and equivalent scanner results at issuance time. |

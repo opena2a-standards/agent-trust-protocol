@@ -247,6 +247,12 @@ Versions follow the OpenA2A spec-family ladder `MAJOR.MINOR.PATCH-{draft|rcN|fin
 
 ### Changed
 
+- Section 4.6: the schema table has a `version` row (the agent's own version, as atx-spec
+  core.md Section 1.1 has it, signed in the ATX TBS), which the Verifiable Credential mapping
+  table already mapped, and the `capabilities` row says what atx-spec core.md says: the set
+  is what the agent's build is attested to be able to perform, not a grant of permission, and
+  the relying party's policy makes the decision. "Why ATX", the README table and
+  `docs/use-cases.md` use the same wording.
 - Section 10.4: `atcVersion` is defined by ATX core.md §1.3a.2 and is not part of the Section
   4.6 tables. Neither table has a row for it, and neither `examples/atx-example.json` nor
   `schemas/atx-vc-v1.schema.json` names it. Section 4.6 and the README's account of the
