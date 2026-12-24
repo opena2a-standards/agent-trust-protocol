@@ -243,6 +243,44 @@ the Section 7.1 form of an `endpoints` value, since `verifyDiscovery` accepts an
 string there, where `verify_discovery` requires a path that starts with `/` and holds no
 `#`, whitespace or control character.
 
+## The form the reference authority serves
+
+The reference authority (Appendix A of the specification) serves its discovery document and
+its trust proofs in a form Sections 7.1 and 4.2 do not define. `AtpClient.verify`, in both
+clients, reads that form: it rewrites the document and the proof in the Section 7.1 and 4.2
+forms and then makes the checks it makes of any other, so a proof that authority serves
+verifies offline from the discovery document it serves, under its Ed25519 and its ML-DSA-65
+key.
+
+| Served | Read as |
+|---|---|
+| A `publicKeys` entry with `publicKey`, a key in base64, and no `publicKeyHex` | A Section 7.1 entry under the entry's `keyId` and `algorithm`, with the key in lowercase hex as `publicKeyHex` |
+| `pqcPublicKey` and `pqcKeyId` in that entry | A second Section 7.1 entry, with `algorithm` `ML-DSA-65`, under `pqcKeyId` |
+| `status` `signing` | `status` `active`, in both entries |
+| `createdAt` | `validFrom`, in both entries |
+| A `signatures` entry of the proof with `keyVersion`, a number, and no `keyId` | An entry whose `keyId` is the one the served document gives the key of that version: `keyId` of the one `publicKeys` entry whose `version` is that number for an Ed25519 signature, and `pqcKeyId` of that entry for an ML-DSA-65 one |
+| `algorithm` `ed25519`, in such an entry | `Ed25519` |
+| `registryDid` in the discovery document, which is the `issuerDid` of the proofs | A trusted issuer, beside `authorityDid` |
+
+Nothing is added that the served form does not hold. A served entry without a `keyId`, with a
+key that is not base64 or not of its algorithm's size, or with a `status` other than
+`signing`, `active`, `retired` or `revoked` is refused as before, with `PARSE_ERROR`; the
+reason names the entry by its position among the rewritten entries. A signature entry whose
+`keyVersion` names no `publicKeys` entry, or more than one, is left without a `keyId`, so the
+proof is rejected with `PARSE_ERROR`. A proof whose `issuerDid` is the `authorityDid` is
+rejected with `SIGNATURE_INVALID` when the document lists its keys under the `registryDid`:
+a `keyId` still has to name a key of `issuerDid`.
+
+`normalize_discovery(discovery)` and `normalize_trust_proof(proof, discovery)`, in TypeScript
+`normalizeDiscovery` and `normalizeTrustProof`, make the rewriting alone, and return a
+document or a proof that is not in the served form as it is; `discovery` is the document as
+the authority served it. The verify functions do not rewrite: `verify_discovery` and
+`verify_trust_proof` accept the Section 7.1 and 4.2 forms only.
+
+The served form does not match `schemas/discovery-v1.schema.json` or
+`schemas/trust-proof-v1.schema.json`, and the [conformance scripts](../conformance/) fail it:
+an authority that serves the Section 7.1 and 4.2 forms needs none of this.
+
 ## Tests
 
 [`fixtures/`](fixtures/) holds byte copies of the 14 fixtures of
@@ -257,6 +295,16 @@ the Section 7.2 batch body; they are apart from the tests of the client's copy o
 discovery document. One reads the Section 4.4.1
 proof and its key table from `ATP-SPEC.md`: the proof verifies with the co-signer's key in
 `second_authorities`, and fails step 7 without the co-signer's entry.
+
+[`served-form/reference-authority.json`](served-form/reference-authority.json) holds a
+discovery document and a trust proof answer in the form the reference authority serves, under
+keys generated for the file, whose private halves were not kept. The tests of each client
+serve both from the local server, verify the proof, and check that a changed proof or
+document does not verify. `scripts/test_checks.py` verifies the same file with the TypeScript
+client, which a Node.js that runs a TypeScript file, as 26.13.1 does, runs from
+`src/index.ts` without a build, and with the
+Python client where `cryptography` is installed, and checks the rewritten key and signature
+entries against the two schemas.
 
 ```bash
 cd clients/python

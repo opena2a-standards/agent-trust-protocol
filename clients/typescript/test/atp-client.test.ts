@@ -27,6 +27,7 @@ import * as atp from "../src/index.js";
 
 // The compiled tests run from dist/test/, three directories below clients/.
 const FIXTURES = new URL("../../../fixtures/", import.meta.url);
+const SERVED = new URL("../../../served-form/reference-authority.json", import.meta.url);
 const SPEC = new URL("../../../../ATP-SPEC.md", import.meta.url);
 const AUTHORITY = "did:opena2a:authority:authority.example";
 const AGENT = "did:opena2a:agent:example-agent";
@@ -1499,5 +1500,125 @@ describe("revocation and batch requests", () => {
       await assert.rejects(client.getTrustBatch(dids as string[]), TypeError);
     }
     assert.equal(authority.requests.length, 1, "a batch the client refuses sends no request");
+  });
+});
+
+/**
+ * clients/served-form/reference-authority.json: a discovery document and a
+ * trust proof answer in the form the reference authority serves, which the
+ * Python client's tests read too. The client requests both from a local
+ * server and verifies the proof offline.
+ */
+describe("the form the reference authority serves", () => {
+  const served = JSON.parse(readFileSync(SERVED, "utf8")) as {
+    now: string;
+    canonical: string;
+    discovery: Members & { authorityDid: string; publicKeys: Record<string, string>[] };
+    response: { proof: Members & { did: string; signatures: Members[] } };
+  };
+  const entry = served.discovery.publicKeys[0] as Record<string, string>;
+  const [ed25519, mlDsa] = served.response.proof.signatures as [Members, Members];
+  const hex = (text: string | undefined): string => Buffer.from(text ?? "", "base64").toString("hex");
+  let authority: Authority;
+  let client: atp.AtpClient;
+
+  beforeEach(async () => {
+    authority = new Authority();
+    authority.routes = new Map<string, Route>([
+      ["/.well-known/atp", { status: 200, body: served.discovery }],
+      ["/api/v1/trust/proof", { status: 200, body: served.response }],
+    ]);
+    client = new atp.AtpClient(await authority.start(), { timeoutMs: 5000 });
+  });
+
+  afterEach(() => authority.stop());
+
+  it("verifies the proof the authority serves from the discovery document it serves", async () => {
+    const proof = await client.getTrustProof(served.response.proof.did);
+    assert.deepEqual(proof, served.response.proof);
+    assert.equal(atp.canonicalString(proof), served.canonical);
+    assert.deepEqual(await client.verify(proof, { now: served.now }), ACCEPTED);
+  });
+
+  it("rewrites the document in the Section 7.1 form", () => {
+    const document = atp.normalizeDiscovery(served.discovery) as Members;
+    assert.deepEqual(atp.verifyDiscovery(document), ACCEPTED);
+    assert.equal(atp.verifyDiscovery(served.discovery).valid, false);
+    const common = { status: "active", validFrom: entry["createdAt"] };
+    assert.deepEqual(document["publicKeys"], [
+      { keyId: entry["keyId"], algorithm: "Ed25519", publicKeyHex: hex(entry["publicKey"]), ...common },
+      { keyId: entry["pqcKeyId"], algorithm: "ML-DSA-65", publicKeyHex: hex(entry["pqcPublicKey"]), ...common },
+    ]);
+    assert.deepEqual({ ...document, publicKeys: served.discovery.publicKeys }, served.discovery);
+    assert.equal(atp.normalizeDiscovery(document), document, "a Section 7.1 document is returned as it is");
+  });
+
+  it("rewrites the proof in the Section 4.2 form", () => {
+    const proof = atp.normalizeTrustProof(served.response.proof, served.discovery) as Members;
+    assert.deepEqual(proof["signatures"], [
+      { keyId: entry["keyId"], algorithm: "Ed25519", value: ed25519["value"] },
+      { keyId: entry["pqcKeyId"], algorithm: "ML-DSA-65", value: mlDsa["value"] },
+    ]);
+    assert.equal(atp.normalizeTrustProof(proof, served.discovery), proof);
+  });
+
+  it("does not verify a changed proof", async () => {
+    const cases: [string, Members, atp.RejectCategory][] = [
+      ["another score", { trustScore: 0.9 }, "SIGNATURE_INVALID"],
+      [
+        "an Ed25519 signature that is not the key's",
+        { signatures: [{ ...ed25519, value: flipFirstByte(ed25519["value"] as string) }, mlDsa] },
+        "SIGNATURE_INVALID",
+      ],
+      [
+        "an ML-DSA-65 signature that is not the key's",
+        { signatures: [ed25519, { ...mlDsa, value: flipFirstByte(mlDsa["value"] as string) }] },
+        "SIGNATURE_INVALID",
+      ],
+      ["only the ML-DSA-65 signature", { signatures: [mlDsa] }, "SIGNATURE_INVALID"],
+      [
+        "a key version the document does not hold",
+        { signatures: [{ ...ed25519, keyVersion: 2 }, mlDsa] },
+        "PARSE_ERROR",
+      ],
+      [
+        "the authorityDid as issuer, whose keys the document does not list",
+        { issuerDid: served.discovery.authorityDid },
+        "SIGNATURE_INVALID",
+      ],
+      ["an issuer the document does not name", { issuerDid: "did:opena2a:registry:another.example" }, "UNTRUSTED_ISSUER"],
+    ];
+    for (const [label, members, category] of cases) {
+      const result = await client.verify({ ...served.response.proof, ...members }, { now: served.now });
+      assert.equal(result.valid, false, label);
+      assert.equal(result.category, category, `${label}: ${result.reason}`);
+    }
+  });
+
+  it("verifies no proof from a changed document", async () => {
+    const { pqcKeyId: _, ...withoutPqcKeyId } = entry;
+    const cases: [string, Members[], atp.RejectCategory][] = [
+      ["a revoked key", [{ ...entry, status: "revoked" }], "SIGNATURE_INVALID"],
+      ["another Ed25519 key", [{ ...entry, publicKey: Buffer.alloc(32).toString("base64") }], "SIGNATURE_INVALID"],
+      ["a key that is not base64", [{ ...entry, publicKey: "not base64" }], "PARSE_ERROR"],
+      ["a status the client does not know", [{ ...entry, status: "pending" }], "PARSE_ERROR"],
+      ["no keyId for the ML-DSA-65 key", [withoutPqcKeyId], "PARSE_ERROR"],
+      ["two entries of one version", [entry, { ...entry, keyId: `${entry["keyId"]}b` }], "PARSE_ERROR"],
+    ];
+    for (const [label, publicKeys, category] of cases) {
+      const stored = new atp.AtpClient("https://authority.example", {
+        discovery: { ...served.discovery, publicKeys },
+      });
+      const result = await stored.verify(served.response.proof, { now: served.now });
+      assert.equal(result.valid, false, label);
+      assert.equal(result.category, category, `${label}: ${result.reason}`);
+    }
+  });
+
+  it("does not trust a registryDid that is not the proof's issuer", async () => {
+    const stored = new atp.AtpClient("https://authority.example", {
+      discovery: { ...served.discovery, registryDid: "did:opena2a:registry:another.example" },
+    });
+    assertRejected(await stored.verify(served.response.proof, { now: served.now }), "UNTRUSTED_ISSUER");
   });
 });

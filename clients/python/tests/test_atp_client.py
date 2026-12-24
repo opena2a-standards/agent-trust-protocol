@@ -43,6 +43,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import atp_client as atp
 
 FIXTURES = pathlib.Path(__file__).resolve().parents[2] / "fixtures"
+SERVED = pathlib.Path(__file__).resolve().parents[2] / "served-form" / "reference-authority.json"
 SPEC = pathlib.Path(__file__).resolve().parents[3] / "ATP-SPEC.md"
 AUTHORITY = "did:opena2a:authority:authority.example"
 COSIGNER = "did:opena2a:authority:cosigner.example"
@@ -1618,6 +1619,135 @@ class WireRequestTests(unittest.TestCase):
             with self.subTest(dids=dids[-1:]), self.assertRaises(ValueError):
                 self.client.get_trust_batch(dids)
         self.assertEqual(len(self.server.requests), 1, "a batch the client refuses sends no request")
+
+
+class ServedFormTests(unittest.TestCase):
+    """clients/served-form/reference-authority.json: a discovery document and
+    a trust proof answer in the form the reference authority serves, which the
+    TypeScript client's tests read too. The client requests both from a local
+    server and verifies the proof offline."""
+
+    def setUp(self):
+        self.served = json.loads(SERVED.read_text(encoding="utf-8"))
+        self.now = self.served["now"]
+        self.server = serve(self, Authority)
+        self.server.routes = {
+            "/.well-known/atp": (200, self.served["discovery"]),
+            "/api/v1/trust/proof": (200, self.served["response"]),
+        }
+        self.client = atp.AtpClient(f"http://127.0.0.1:{self.server.server_address[1]}", timeout=5)
+
+    def verify(self, **members) -> atp.VerifyResult:
+        return self.client.verify({**self.served["response"]["proof"], **members}, now=self.now)
+
+    def test_the_proof_the_authority_serves_verifies_from_the_discovery_document_it_serves(self):
+        proof = self.client.get_trust_proof(self.served["response"]["proof"]["did"])
+        self.assertEqual(proof, self.served["response"]["proof"])
+        self.assertEqual(atp.canonical_string(proof), self.served["canonical"])
+        result = self.client.verify(proof, now=self.now)
+        self.assertEqual((result.valid, result.category, result.reason), (True, None, ""))
+
+    def test_the_document_is_rewritten_in_the_section_7_1_form(self):
+        served = self.served["discovery"]
+        entry = served["publicKeys"][0]
+        document = atp.normalize_discovery(served)
+        self.assertTrue(atp.verify_discovery(document).valid)
+        self.assertFalse(atp.verify_discovery(served).valid)
+        self.assertEqual(
+            document["publicKeys"],
+            [
+                {
+                    "keyId": entry["keyId"],
+                    "algorithm": "Ed25519",
+                    "publicKeyHex": base64.b64decode(entry["publicKey"]).hex(),
+                    "status": "active",
+                    "validFrom": entry["createdAt"],
+                },
+                {
+                    "keyId": entry["pqcKeyId"],
+                    "algorithm": "ML-DSA-65",
+                    "publicKeyHex": base64.b64decode(entry["pqcPublicKey"]).hex(),
+                    "status": "active",
+                    "validFrom": entry["createdAt"],
+                },
+            ],
+        )
+        self.assertEqual({**document, "publicKeys": served["publicKeys"]}, served)
+        self.assertIs(atp.normalize_discovery(document), document, "a Section 7.1 document is returned as it is")
+
+    def test_the_proof_is_rewritten_in_the_section_4_2_form(self):
+        served = self.served["response"]["proof"]
+        entry = self.served["discovery"]["publicKeys"][0]
+        proof = atp.normalize_trust_proof(served, self.served["discovery"])
+        self.assertEqual(
+            [(s["keyId"], s["algorithm"], s["value"]) for s in proof["signatures"]],
+            [
+                (entry["keyId"], "Ed25519", served["signatures"][0]["value"]),
+                (entry["pqcKeyId"], "ML-DSA-65", served["signatures"][1]["value"]),
+            ],
+        )
+        self.assertTrue(all("keyVersion" not in s for s in proof["signatures"]))
+        self.assertIs(atp.normalize_trust_proof(proof, self.served["discovery"]), proof)
+
+    def test_a_changed_proof_does_not_verify(self):
+        signatures = self.served["response"]["proof"]["signatures"]
+        cases = {
+            "another score": ({"trustScore": 0.9}, "SIGNATURE_INVALID"),
+            "an Ed25519 signature that is not the key's": (
+                {"signatures": [{**signatures[0], "value": flip_first_byte(signatures[0]["value"])}, signatures[1]]},
+                "SIGNATURE_INVALID",
+            ),
+            "an ML-DSA-65 signature that is not the key's": (
+                {"signatures": [signatures[0], {**signatures[1], "value": flip_first_byte(signatures[1]["value"])}]},
+                "SIGNATURE_INVALID",
+            ),
+            "only the ML-DSA-65 signature": ({"signatures": signatures[1:]}, "SIGNATURE_INVALID"),
+            "a key version the document does not hold": (
+                {"signatures": [{**signatures[0], "keyVersion": 2}, signatures[1]]},
+                "PARSE_ERROR",
+            ),
+            "the authorityDid as issuer, whose keys the document does not list": (
+                {"issuerDid": self.served["discovery"]["authorityDid"]},
+                "SIGNATURE_INVALID",
+            ),
+            "an issuer the document does not name": (
+                {"issuerDid": "did:opena2a:registry:another.example"},
+                "UNTRUSTED_ISSUER",
+            ),
+        }
+        for label, (members, category) in cases.items():
+            with self.subTest(label):
+                result = self.verify(**members)
+                self.assertEqual((result.valid, result.category), (False, category), result.reason)
+
+    def test_a_changed_document_verifies_no_proof(self):
+        entry = self.served["discovery"]["publicKeys"][0]
+        other = base64.b64encode(bytes(32)).decode()
+        cases = {
+            "a revoked key": ({**entry, "status": "revoked"}, "SIGNATURE_INVALID"),
+            "another Ed25519 key": ({**entry, "publicKey": other}, "SIGNATURE_INVALID"),
+            "a key that is not base64": ({**entry, "publicKey": "not base64"}, "PARSE_ERROR"),
+            "a status the client does not know": ({**entry, "status": "pending"}, "PARSE_ERROR"),
+            "no keyId for the ML-DSA-65 key": (
+                {name: value for name, value in entry.items() if name != "pqcKeyId"},
+                "PARSE_ERROR",
+            ),
+            "two entries of one version": (None, "PARSE_ERROR"),
+        }
+        for label, (key, category) in cases.items():
+            with self.subTest(label):
+                keys = [key] if key is not None else [entry, {**entry, "keyId": entry["keyId"] + "b"}]
+                client = atp.AtpClient(
+                    "https://authority.example", discovery={**self.served["discovery"], "publicKeys": keys}
+                )
+                result = client.verify(self.served["response"]["proof"], now=self.now)
+                self.assertEqual((result.valid, result.category), (False, category), result.reason)
+
+    def test_a_registry_did_that_is_not_the_proofs_issuer_is_not_enough(self):
+        document = {**self.served["discovery"], "registryDid": "did:opena2a:registry:another.example"}
+        client = atp.AtpClient("https://authority.example", discovery=document)
+        result = client.verify(self.served["response"]["proof"], now=self.now)
+        self.assertEqual(result.category, "UNTRUSTED_ISSUER")
 
 
 if __name__ == "__main__":
